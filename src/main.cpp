@@ -151,6 +151,12 @@ void drawUI(State state) {
         M5.Display.setTextDatum(bottom_center);
         M5.Display.setFont(&fonts::FreeSansBold9pt7b);
         M5.Display.drawString("[A]", 65, 225);
+    } else {
+        // Show Cancel hint during active states
+        M5.Display.setTextColor(M5.Display.color565(150, 150, 150));
+        M5.Display.setTextDatum(bottom_center);
+        M5.Display.setFont(&fonts::FreeSansBold9pt7b);
+        M5.Display.drawString("[C] CANCEL", 255, 225);
     }
 
     M5.Display.endWrite();
@@ -213,12 +219,43 @@ void loop() {
     M5.update();
     updateLEDs();
 
+    // GLOBAL CANCEL: Button C resets to IDLE from any active state
+    if (M5.BtnC.wasPressed() && current_state != IDLE) {
+        // Stop recording
+        is_recording = false;
+        timerAlarmDisable(timer);
+        timerAlarmEnable(timer); // Re-enable alarm but not recording
+        
+        // Stop playback
+        M5.Speaker.stop();
+        M5.Speaker.setVolume(0);
+        
+        // Notify PC
+        Serial.println("CMD:CANCEL");
+        
+        // Reset state
+        current_state = IDLE;
+        drawUI(IDLE);
+        return;
+    }
+
     // Handle Serial Commands (Incoming audio response)
     if (Serial.available() > 0) {
         String line = Serial.readStringUntil('\n');
         line.trim();
         
         if (line.startsWith("CMD:PLAY:")) {
+            // Only accept playback if we are actually waiting for it (THINKING)
+            if (current_state != THINKING) {
+                // Ignore audio if we were cancelled or are in another state
+                int bytes_to_skip = line.substring(9).toInt();
+                while (bytes_to_skip > 0) {
+                    int read_now = Serial.read();
+                    if (read_now != -1) bytes_to_skip--;
+                }
+                return;
+            }
+
             // Disable mic timer during playback
             timerAlarmDisable(timer);
             

@@ -128,6 +128,17 @@ nvidia_client = OpenAI(
     api_key=os.getenv("NVIDIA_API_KEY")
 )
 
+def is_cancelled(ser):
+    """Checks if a CANCEL command is waiting in the serial buffer."""
+    if ser.in_waiting > 0:
+        line = ser.readline().decode('utf-8', errors='ignore').strip()
+        if line == "CMD:CANCEL":
+            ui_state.state = "IDLE"
+            ui_state.stt_text = "CANCELLED"
+            update_ui()
+            return True
+    return False
+
 def process_audio_stt(raw_pcm_data):
     ui_state.state = "THINKING (STT)"
     ui_state.stt_text = "Transcribing..."
@@ -261,6 +272,12 @@ async def main_loop():
                         ui_state.llm_response = "..."
                         update_ui()
                     
+                    elif line == "CMD:CANCEL":
+                        ui_state.state = "IDLE"
+                        ui_state.stt_text = "CANCELLED"
+                        ui_state.llm_response = "..."
+                        update_ui()
+                    
                     elif line.startswith("AUDIO:"):
                         try:
                             bytes_to_read = int(line.split(":")[1])
@@ -280,12 +297,29 @@ async def main_loop():
                             if len(raw_audio) < bytes_to_read:
                                 continue
 
+                            # Step 1: Transcription
                             text = process_audio_stt(raw_audio)
-                            if text:
-                                answer = get_llm_response(text)
-                                pcm_response = await generate_tts_pcm(answer)
-                                if pcm_response:
-                                    send_to_m5(ser, pcm_response)
+                            if not text or is_cancelled(ser): 
+                                ui_state.state = "IDLE"
+                                update_ui()
+                                continue
+                            
+                            # Step 2: LLM Response
+                            answer = get_llm_response(text)
+                            if not answer or is_cancelled(ser):
+                                ui_state.state = "IDLE"
+                                update_ui()
+                                continue
+                            
+                            # Step 3: TTS Generation
+                            pcm_response = await generate_tts_pcm(answer)
+                            if not pcm_response or is_cancelled(ser):
+                                ui_state.state = "IDLE"
+                                update_ui()
+                                continue
+                            
+                            # Step 4: Final Upload
+                            send_to_m5(ser, pcm_response)
                             
                             ui_state.state = "IDLE"
                             update_ui()
