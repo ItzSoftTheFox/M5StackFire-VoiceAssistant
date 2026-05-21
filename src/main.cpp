@@ -31,12 +31,84 @@ void IRAM_ATTR onTimer() {
     portEXIT_CRITICAL_ISR(&timerMux);
 }
 
-// UI Helper
-void updateDisplay(const char* text, uint16_t color) {
+// UI Helper - Modern Card Design
+void drawUI(State state) {
+    M5.Display.startWrite();
+    
+    // Background - Dark mode
+    uint16_t bgColor = M5.Display.color565(18, 18, 18);
+    M5.Display.fillScreen(bgColor);
+
+    // Header
+    M5.Display.setTextColor(M5.Display.color565(100, 100, 100));
+    M5.Display.setTextDatum(top_center);
+    M5.Display.setFont(&fonts::FreeSansBold9pt7b);
+    M5.Display.drawString("AI VOICE ASSISTANT", 160, 12);
+
+    // Main Card
+    uint16_t cardColor = M5.Display.color565(36, 36, 38);
+    M5.Display.fillRoundRect(15, 45, 290, 150, 12, cardColor);
+    
+    uint16_t accentColor = TFT_WHITE;
+    const char* statusText = "READY";
+    const char* subText = "Tap Button A to talk";
+    
+    switch (state) {
+        case IDLE:
+            accentColor = M5.Display.color565(200, 200, 200);
+            statusText = "READY";
+            subText = "Tap Button A";
+            break;
+        case LISTENING:
+            accentColor = M5.Display.color565(255, 59, 48); // iOS Red
+            statusText = "LISTENING";
+            subText = "Recording...";
+            break;
+        case THINKING:
+            accentColor = M5.Display.color565(10, 132, 255); // iOS Blue
+            statusText = "THINKING";
+            subText = "Processing AI response";
+            break;
+        case SPEAKING:
+            accentColor = M5.Display.color565(48, 209, 88); // iOS Green
+            statusText = "SPEAKING";
+            subText = "AI is replying...";
+            break;
+    }
+
+    // Left Accent Bar
+    M5.Display.fillRoundRect(15, 45, 6, 150, 6, accentColor);
+    
+    // Status Text
+    M5.Display.setTextColor(accentColor);
+    M5.Display.setFont(&fonts::FreeSansBold18pt7b);
+    M5.Display.setTextDatum(middle_center);
+    M5.Display.drawString(statusText, 160, 105);
+    
+    // Sub Text
+    M5.Display.setTextColor(M5.Display.color565(180, 180, 180));
+    M5.Display.setFont(&fonts::FreeSans9pt7b);
+    M5.Display.drawString(subText, 160, 155);
+
+    // Footer
+    if (state == IDLE) {
+        M5.Display.setTextColor(TFT_WHITE);
+        M5.Display.setTextDatum(bottom_center);
+        M5.Display.setFont(&fonts::FreeSansBold9pt7b);
+        M5.Display.drawString("[ BUTTON A ]", 160, 225);
+    }
+
+    M5.Display.endWrite();
+}
+
+void drawError(const char* msg) {
     M5.Display.fillScreen(TFT_BLACK);
-    M5.Display.setTextColor(color);
-    M5.Display.setCursor(10, 100);
-    M5.Display.print(text);
+    M5.Display.setTextColor(TFT_RED);
+    M5.Display.setFont(&fonts::FreeSansBold12pt7b);
+    M5.Display.setTextDatum(middle_center);
+    M5.Display.drawString("ERROR", 160, 80);
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.drawString(msg, 160, 120);
 }
 
 void setup() {
@@ -50,16 +122,14 @@ void setup() {
     // IMPORTANT: Make sure speaker is OFF during startup to avoid conflicts
     M5.Speaker.end();
 
-    M5.Display.setTextSize(2);
-    
     // Allocate PSRAM buffer
     if (!psramFound()) {
-        updateDisplay("NO PSRAM!", TFT_ORANGE);
+        drawError("NO PSRAM!");
         while(1) delay(100);
     }
     audio_buffer = (int16_t*)heap_caps_malloc(BUFFER_SIZE, MALLOC_CAP_SPIRAM);
     if (audio_buffer == nullptr) {
-        updateDisplay("MEM ERROR!", TFT_ORANGE);
+        drawError("MEM ERROR!");
         while(1) delay(100);
     }
     
@@ -73,7 +143,7 @@ void setup() {
     timerAlarmWrite(timer, 1000000 / SAMPLE_RATE, true);
     timerAlarmEnable(timer);
 
-    updateDisplay("Ready: Press A", TFT_WHITE);
+    drawUI(IDLE);
 }
 
 void loop() {
@@ -90,7 +160,7 @@ void loop() {
             
             int bytes_to_receive = line.substring(9).toInt();
             current_state = SPEAKING;
-            updateDisplay("SPEAKING...", TFT_GREEN);
+            drawUI(SPEAKING);
             
             uint8_t* play_buffer = (uint8_t*)malloc(bytes_to_receive);
             if (play_buffer) {
@@ -117,14 +187,14 @@ void loop() {
             // Re-enable timer
             timerAlarmEnable(timer);
             current_state = IDLE;
-            updateDisplay("Ready: Press A", TFT_WHITE);
+            drawUI(IDLE);
         }
     }
 
     // STATE TRANSITION: IDLE -> LISTENING
     if (M5.BtnA.wasPressed() && current_state == IDLE) {
         current_state = LISTENING;
-        updateDisplay("LISTENING...", TFT_RED);
+        drawUI(LISTENING);
         
         Serial.println("CMD:RECORD"); 
         
@@ -137,7 +207,7 @@ void loop() {
     // STATE TRANSITION: LISTENING -> THINKING
     if (current_state == LISTENING && !is_recording) {
         current_state = THINKING;
-        updateDisplay("THINKING...", TFT_CYAN);
+        drawUI(THINKING);
         
         int bytes_to_send = sample_index * sizeof(int16_t);
         
@@ -147,3 +217,4 @@ void loop() {
         Serial.flush(); 
     }
 }
+
