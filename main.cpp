@@ -7,7 +7,7 @@ State current_state = IDLE;
 
 // --- Audio & Timer Settings ---
 const uint32_t SAMPLE_RATE = 16000;
-const uint32_t RECORD_TIME = 4; // Hardcoded 4 seconds for now
+const uint32_t RECORD_TIME = 4;
 const uint32_t MAX_SAMPLES = SAMPLE_RATE * RECORD_TIME;
 const uint32_t BUFFER_SIZE = MAX_SAMPLES * sizeof(int16_t);
 

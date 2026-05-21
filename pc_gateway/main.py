@@ -12,15 +12,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# === SNADNO ZMĚNITELNÉ NASTAVENÍ (CUSTOMIZABLE SETTINGS) ===
-SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyACM0') 
+# === CUSTOMIZABLE SETTINGS ===
+
+SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyACM0') # Use the SERIAL_PORT as a main, the '/dev/ttyACM0' is used as a default
 BAUD_RATE = 921600
 
-STT_MODEL = "whisper-large-v3"
-LLM_MODEL = "meta/llama-3.3-70b-instruct"
-VOICE = "cs-CZ-AntoninNeural"
-SYSTEM_PROMPT = "Jsi přátelský hlasový asistent v M5Stacku. Odpovídej stručně a jasně česky."
-SAMPLE_RATE = 16000
+STT_MODEL = "whisper-large-v3" # This doesn't need a change, if you will use Groq(Whisper)
+LLM_MODEL = "meta/llama-3.3-70b-instruct" # U can choose any llm that NVIDIA has
+VOICE = "cs-CZ-AntoninNeural" # Lanquage of STT
+SYSTEM_PROMPT = "Jsi přátelský hlasový asistent v M5Stacku. Odpovídej stručně a jasně česky." # There you can change the Behavior of the LLM model
+SAMPLE_RATE = 16000 # A 16,000 Hz sample rate is the industry standard for VoIP (Voice over IP) and voice AI applications like Whisper
+
 # ========================================================
 
 # Clients
@@ -90,7 +92,6 @@ async def generate_tts_pcm(text):
             print("Chyba: Žádná data z TTS.")
             return None
 
-        # Added massive volume boost (+20dB) and normalization
         command = [
             'ffmpeg', '-y', '-i', 'pipe:0', 
             '-af', 'volume=20dB,loudnorm=I=-16:TP=-1.5:LRA=11', 
