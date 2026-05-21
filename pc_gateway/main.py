@@ -10,20 +10,116 @@ from groq import Groq
 from openai import OpenAI
 from dotenv import load_dotenv
 
+from rich.console import Console
+from rich.panel import Panel
+from rich.live import Live
+from rich.layout import Layout
+from rich.table import Table
+from rich.text import Text
+from rich.status import Status
+from rich.columns import Columns
+from datetime import datetime
+
 load_dotenv()
 
 # === CUSTOMIZABLE SETTINGS ===
-
-SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyACM0') # Use the SERIAL_PORT as a main, the '/dev/ttyACM0' is used as a default
+SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyACM0')
 BAUD_RATE = 921600
-
-STT_MODEL = "whisper-large-v3" # This doesn't need a change, if you will use Groq(Whisper)
-LLM_MODEL = "meta/llama-3.3-70b-instruct" # U can choose any llm that NVIDIA has
-VOICE = "cs-CZ-AntoninNeural" # Lanquage of STT
-SYSTEM_PROMPT = "Jsi přátelský hlasový asistent v M5Stacku. Odpovídej stručně a jasně česky." # There you can change the Behavior of the LLM model
-SAMPLE_RATE = 16000 # A 16,000 Hz sample rate is the industry standard for VoIP (Voice over IP) and voice AI applications like Whisper
-
+STT_MODEL = "whisper-large-v3"
+LLM_MODEL = "meta/llama-3.3-70b-instruct"
+VOICE = "cs-CZ-AntoninNeural"
+SYSTEM_PROMPT = "Jsi přátelský hlasový asistent v M5Stacku. Odpovídej stručně a jasně česky."
+SAMPLE_RATE = 16000
 # ========================================================
+
+# UI Setup
+console = Console()
+history = []
+live_ui = None  # Global reference for real-time updates
+
+def create_layout() -> Layout:
+    layout = Layout()
+    layout.split_column(
+        Layout(name="header", size=3),
+        Layout(name="main"),
+        Layout(name="footer", size=3)
+    )
+    layout["main"].split_row(
+        Layout(name="status_panel", ratio=1),
+        Layout(name="history_panel", ratio=2)
+    )
+    return layout
+
+class UIState:
+    def __init__(self):
+        self.state = "IDLE"
+        self.stt_text = "..."
+        self.llm_response = "..."
+        self.last_sync = "Never"
+        self.error = None
+
+ui_state = UIState()
+
+def get_status_renderable():
+    state_colors = {
+        "IDLE": "white",
+        "LISTENING": "bold red",
+        "THINKING (STT)": "bold cyan",
+        "THINKING (LLM)": "bold cyan",
+        "SPEAKING (TTS)": "bold green",
+        "SPEAKING (UPLOAD)": "bold green",
+        "ERROR": "bold red"
+    }
+    color = state_colors.get(ui_state.state, "white")
+    
+    table = Table.grid(expand=True)
+    table.add_column()
+    
+    # State & Connection
+    table.add_row(Panel(Text(ui_state.state, justify="center", style=color), title="System Status", border_style=color))
+    
+    # Live Report Panel
+    report_table = Table.grid(expand=True)
+    report_table.add_column(style="dim", width=12)
+    report_table.add_column()
+    report_table.add_row("User Said:", f"[bold blue]{ui_state.stt_text}[/]")
+    report_table.add_row("AI Response:", f"[bold green]{ui_state.llm_response}[/]")
+    table.add_row(Panel(report_table, title="Real-time Report", border_style="yellow"))
+
+    table.add_row(Panel(f"[bold cyan]Port:[/][white] {SERIAL_PORT} [dim]({BAUD_RATE})[/]\n[bold cyan]Last Sync:[/] {ui_state.last_sync}", title="Telemetry"))
+    
+    if ui_state.error:
+        table.add_row(Panel(f"[bold red]{ui_state.error}", title="System Error", border_style="red"))
+        
+    return table
+
+def get_history_renderable():
+    table = Table(show_header=True, header_style="bold magenta", expand=True, box=None)
+    table.add_column("Time", style="dim", width=10)
+    table.add_column("Source", width=10)
+    table.add_column("Message")
+    
+    # Show last 8 messages
+    for msg in history[-8:]:
+        table.add_row(msg['time'], msg['source'], msg['text'])
+    
+    return Panel(table, title="Conversation Logs", border_style="magenta")
+
+def update_ui():
+    if live_ui:
+        layout = create_layout()
+        layout["header"].update(Panel(Text("M5STACK AI VOICE ASSISTANT GATEWAY v2.0", justify="center", style="bold yellow"), border_style="yellow"))
+        layout["footer"].update(Panel(Text("Active Connection established • Monitoring Serial Data", justify="center", style="dim"), border_style="dim"))
+        layout["status_panel"].update(get_status_renderable())
+        layout["history_panel"].update(get_history_renderable())
+        live_ui.update(layout)
+        live_ui.refresh()
+
+def add_to_history(source, text):
+    now = datetime.now().strftime("%H:%M:%S")
+    history.append({"time": now, "source": source, "text": text})
+    ui_state.last_sync = now
+    update_ui()
 
 # Clients
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
@@ -33,8 +129,11 @@ nvidia_client = OpenAI(
 )
 
 def process_audio_stt(raw_pcm_data):
-    """Transcribes audio using Groq Whisper."""
-    print("--- STT START ---")
+    ui_state.state = "THINKING (STT)"
+    ui_state.stt_text = "Transcribing..."
+    ui_state.llm_response = "..."
+    update_ui()
+    
     wav_io = io.BytesIO()
     with wave.open(wav_io, 'wb') as wav_file:
         wav_file.setnchannels(1)
@@ -51,15 +150,19 @@ def process_audio_stt(raw_pcm_data):
             model=STT_MODEL,
             language="cs"
         )
-        print(f"[VY]: {transcription.text}")
+        ui_state.stt_text = transcription.text
+        add_to_history("[bold blue]USER[/]", transcription.text)
+        update_ui()
         return transcription.text
     except Exception as e:
-        print(f"Chyba při přepisu (Groq): {e}")
+        ui_state.error = f"STT Error: {str(e)}"
+        update_ui()
         return None
 
 def get_llm_response(text):
-    """Gets response from NVIDIA NIM."""
-    print(f"--- LLM START ({LLM_MODEL}) ---")
+    ui_state.state = "THINKING (LLM)"
+    ui_state.llm_response = "Thinking..."
+    update_ui()
     try:
         response = nvidia_client.chat.completions.create(
             model=LLM_MODEL,
@@ -71,15 +174,18 @@ def get_llm_response(text):
             max_tokens=150
         )
         answer = response.choices[0].message.content
-        print(f"[AI]: {answer}")
+        ui_state.llm_response = answer
+        add_to_history("[bold green]AI[/]", answer)
+        update_ui()
         return answer
     except Exception as e:
-        print(f"Chyba LLM: {e}")
-        return "Omlouvám se, došlo k chybě při komunikaci s mozkem."
+        ui_state.error = f"LLM Error: {str(e)}"
+        update_ui()
+        return "I am sorry, there was an error in my neural network."
 
 async def generate_tts_pcm(text):
-    """Generates TTS using edge-tts and converts to raw PCM using FFmpeg with MASSIVE normalization and boost."""
-    print(f"--- TTS START ({VOICE}) ---")
+    ui_state.state = "SPEAKING (TTS)"
+    update_ui()
     try:
         communicate = edge_tts.Communicate(text, VOICE)
         mp3_data = io.BytesIO()
@@ -89,7 +195,6 @@ async def generate_tts_pcm(text):
         
         mp3_bytes = mp3_data.getvalue()
         if not mp3_bytes:
-            print("Chyba: Žádná data z TTS.")
             return None
 
         command = [
@@ -103,94 +208,105 @@ async def generate_tts_pcm(text):
         pcm_data, err = process.communicate(input=mp3_bytes)
         
         if process.returncode != 0:
-            print(f"Chyba FFmpeg: {err.decode()}")
+            ui_state.error = f"FFmpeg Error: {err.decode()}"
+            update_ui()
             return None
             
-        print(f"TTS Hotovo: {len(pcm_data)} bytů PCM (zesíleno).")
+        ui_state.state = "SPEAKING (UPLOAD)"
+        update_ui()
         return pcm_data
     except Exception as e:
-        print(f"Chyba při TTS: {e}")
+        ui_state.error = f"TTS Error: {str(e)}"
+        update_ui()
         return None
 
 def send_to_m5(ser, pcm_data):
-    """Sends audio data back to M5Stack in chunks."""
     if not pcm_data:
         return
     
-    print(f"--- ODESÍLÁNÍ DO M5 ({len(pcm_data)} bytů) ---")
     header = f"CMD:PLAY:{len(pcm_data)}\n".encode('utf-8')
     ser.write(header)
     
-    # Send in chunks to avoid overwhelming the serial buffer
     chunk_size = 1024
     for i in range(0, len(pcm_data), chunk_size):
         ser.write(pcm_data[i:i+chunk_size])
-        time.sleep(0.001) # Tiny delay for stability
+        time.sleep(0.001)
     
     ser.flush()
-    print("Odesláno.")
 
 async def main_loop():
-    print(f"Otevírám port {SERIAL_PORT}...")
-    try:
-        ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=2)
-        ser.reset_input_buffer()
-        ser.reset_output_buffer()
-    except Exception as e:
-        print(f"Nelze otevřít port! Detail: {e}")
-        return
-
-    print("Gateway běží. Zmáčkni 'A' na M5Stacku...")
-    
-    while True:
+    global live_ui
+    with Live(auto_refresh=False) as live:
+        live_ui = live
         try:
-            if ser.in_waiting > 0:
-                line = ser.readline().decode('utf-8', errors='ignore').strip()
-                
-                if line == "CMD:RECORD":
-                    print("\n[M5]: Začínám nahrávat...")
-                
-                elif line.startswith("AUDIO:"):
-                    try:
-                        bytes_to_read = int(line.split(":")[1])
-                        print(f"[M5]: Posílám audio ({bytes_to_read} bytů)...")
-                        
-                        raw_audio = b''
-                        start_time = time.time()
-                        while len(raw_audio) < bytes_to_read:
-                            chunk = ser.read(min(bytes_to_read - len(raw_audio), 4096))
-                            if not chunk:
-                                if time.time() - start_time > 5:
-                                    print("Chyba: Timeout při čtení audia!")
-                                    break
-                                continue
-                            raw_audio += chunk
-                        
-                        if len(raw_audio) < bytes_to_read:
-                            print(f"Chyba: Přijato pouze {len(raw_audio)} z {bytes_to_read} bytů.")
-                            continue
+            ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=2)
+            ser.reset_input_buffer()
+            ser.reset_output_buffer()
+            ui_state.error = None
+            update_ui()
+        except Exception as e:
+            ui_state.state = "ERROR"
+            ui_state.error = f"Could not open port: {e}"
+            update_ui()
+            return
 
-                        text = process_audio_stt(raw_audio)
-                        if text:
-                            answer = get_llm_response(text)
-                            pcm_response = await generate_tts_pcm(answer)
-                            if pcm_response:
-                                send_to_m5(ser, pcm_response)
-                        
-                        print("\n--- HOTOVO. Čekám na další povel. ---")
-
-                    except Exception as e:
-                        print(f"Chyba zpracování: {e}")
-            
-            await asyncio.sleep(0.01)
-        except serial.SerialException as e:
-            print(f"Chyba spojení: {e}")
-            await asyncio.sleep(2)
+        while True:
             try:
-                ser.close()
-                ser.open()
-            except:
-                pass
+                if ser.in_waiting > 0:
+                    line = ser.readline().decode('utf-8', errors='ignore').strip()
+                    
+                    if line == "CMD:RECORD":
+                        ui_state.state = "LISTENING"
+                        ui_state.stt_text = "..."
+                        ui_state.llm_response = "..."
+                        update_ui()
+                    
+                    elif line.startswith("AUDIO:"):
+                        try:
+                            bytes_to_read = int(line.split(":")[1])
+                            
+                            raw_audio = b''
+                            start_time = time.time()
+                            while len(raw_audio) < bytes_to_read:
+                                chunk = ser.read(min(bytes_to_read - len(raw_audio), 4096))
+                                if not chunk:
+                                    if time.time() - start_time > 5:
+                                        ui_state.error = "Audio Read Timeout"
+                                        update_ui()
+                                        break
+                                    continue
+                                raw_audio += chunk
+                            
+                            if len(raw_audio) < bytes_to_read:
+                                continue
+
+                            text = process_audio_stt(raw_audio)
+                            if text:
+                                answer = get_llm_response(text)
+                                pcm_response = await generate_tts_pcm(answer)
+                                if pcm_response:
+                                    send_to_m5(ser, pcm_response)
+                            
+                            ui_state.state = "IDLE"
+                            update_ui()
+
+                        except Exception as e:
+                            ui_state.error = f"Processing Error: {e}"
+                            update_ui()
+                
+                await asyncio.sleep(0.01)
+            except serial.SerialException as e:
+                ui_state.state = "ERROR"
+                ui_state.error = f"Connection Lost: {e}"
+                update_ui()
+                await asyncio.sleep(2)
+                try:
+                    ser.close()
+                    ser.open()
+                    ui_state.error = None
+                    update_ui()
+                except:
+                    pass
 
 if __name__ == "__main__":
     asyncio.run(main_loop())

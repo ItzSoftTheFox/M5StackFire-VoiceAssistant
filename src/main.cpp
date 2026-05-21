@@ -1,9 +1,64 @@
 #include <M5Unified.h>
 #include <driver/adc.h>
+#include <FastLED.h>
 
 // --- State Machine Definitions ---
 enum State { IDLE, LISTENING, THINKING, SPEAKING };
 State current_state = IDLE;
+
+// --- LED & Animation Settings ---
+#define LED_PIN 15
+#define NUM_LEDS 10
+CRGB leds[NUM_LEDS];
+
+void updateLEDs() {
+    static uint8_t wave_offset = 0;
+    static uint32_t last_update = 0;
+    
+    // Slow down the update rate of the animation frame
+    if (millis() - last_update < 20) return; 
+    last_update = millis();
+    
+    wave_offset += 1; // Much slower increment (was 4)
+
+    switch (current_state) {
+        case IDLE:
+            // Soft White for Ready
+            fill_solid(leds, NUM_LEDS, CRGB(50, 50, 50));
+            break;
+
+        case LISTENING:
+            // High-contrast Ocean Wave
+            for (int i = 0; i < NUM_LEDS; i++) {
+                // (i * 30) makes the wave more 'compressed' so you see more color variation
+                // wave_offset * 2 makes it slightly faster than the idle pulse
+                uint8_t wave = sin8((i * 30) + (wave_offset * 2)); 
+                
+                // Map from Deep Blue/Black to Bright Cyan
+                uint8_t g = map(wave, 0, 255, 0, 180); 
+                uint8_t b = map(wave, 0, 255, 30, 255);
+                leds[i] = CRGB(0, g, b);
+            }
+            break;
+
+        case THINKING:
+            // Full Breathing Cyan (Color to OFF)
+            {
+                // sin8 goes 0-255. We use it to drive the brightness directly.
+                uint8_t pulse = sin8(wave_offset * 2); 
+                uint8_t g = map(pulse, 0, 255, 0, 150);
+                uint8_t b = map(pulse, 0, 255, 0, 255);
+                fill_solid(leds, NUM_LEDS, CRGB(0, g, b));
+            }
+            break;
+
+        case SPEAKING:
+            // Solid Green
+            fill_solid(leds, NUM_LEDS, CRGB(0, 100, 0));
+            break;
+    }
+    FastLED.show();
+}
 
 // --- Audio & Timer Settings ---
 const uint32_t SAMPLE_RATE = 16000;
@@ -95,7 +150,7 @@ void drawUI(State state) {
         M5.Display.setTextColor(TFT_WHITE);
         M5.Display.setTextDatum(bottom_center);
         M5.Display.setFont(&fonts::FreeSansBold9pt7b);
-        M5.Display.drawString("[ BUTTON A ]", 160, 225);
+        M5.Display.drawString("[A]", 65, 225);
     }
 
     M5.Display.endWrite();
@@ -119,8 +174,16 @@ void setup() {
     Serial.begin(921600); 
     Serial.setTimeout(1000); 
 
-    // IMPORTANT: Make sure speaker is OFF during startup to avoid conflicts
-    M5.Speaker.end();
+    // Initial LED state
+    FastLED.addLeds<SK6812, LED_PIN, GRB>(leds, NUM_LEDS);
+    FastLED.setBrightness(40);
+    fill_solid(leds, NUM_LEDS, CRGB::Black);
+    FastLED.show();
+
+    // M5Stack Fire LEDs are powered through the Speaker system.
+    // We keep Speaker initialized but set volume to 0 when not in use.
+    M5.Speaker.begin();
+    M5.Speaker.setVolume(0);
 
     // Allocate PSRAM buffer
     if (!psramFound()) {
@@ -135,7 +198,7 @@ void setup() {
     
     // Setup ADC for Mic
     adc1_config_width(ADC_WIDTH_BIT_12);
-    adc1_config_channel_atten(ADC1_CHANNEL_6, ADC_ATTEN_DB_11);
+    adc1_config_channel_atten(ADC1_CHANNEL_6, ADC_ATTEN_DB_12);
     
     // Setup Timer
     timer = timerBegin(0, 80, true);
@@ -148,6 +211,7 @@ void setup() {
 
 void loop() {
     M5.update();
+    updateLEDs();
 
     // Handle Serial Commands (Incoming audio response)
     if (Serial.available() > 0) {
@@ -167,8 +231,6 @@ void loop() {
                 int received = Serial.readBytes(play_buffer, bytes_to_receive);
                 
                 if (received > 0) {
-                    // WAKE UP SPEAKER (The pattern that works on Fire)
-                    M5.Speaker.begin();
                     M5.Speaker.setVolume(200);
                     
                     M5.Speaker.playRaw((int16_t*)play_buffer, received / 2, SAMPLE_RATE, false, 1, 0, true);
@@ -176,10 +238,11 @@ void loop() {
                     while (M5.Speaker.isPlaying()) {
                         delay(10);
                         M5.update();
+                        updateLEDs(); // Keep LEDs animating during playback
                     }
                     
-                    // PUT SPEAKER BACK TO SLEEP
-                    M5.Speaker.end();
+                    // SILENCE SPEAKER (But keep it "begun" for LEDs)
+                    M5.Speaker.setVolume(0);
                 }
                 free(play_buffer);
             }
