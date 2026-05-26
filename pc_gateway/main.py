@@ -20,6 +20,8 @@ from rich.status import Status
 from rich.columns import Columns
 from datetime import datetime
 
+from rag_engine import initialize_rag
+
 load_dotenv()
 
 # === CUSTOMIZABLE SETTINGS ===
@@ -28,9 +30,15 @@ BAUD_RATE = 921600
 STT_MODEL = "whisper-large-v3"
 LLM_MODEL = "meta/llama-3.3-70b-instruct"
 VOICE = "cs-CZ-AntoninNeural"
-SYSTEM_PROMPT = "Jsi přátelský hlasový asistent v M5Stacku. Odpovídej stručně a jasně česky."
+SYSTEM_PROMPT = """Jsi přátelský hlasový asistent v M5Stacku pro školu EDUCAnet Brno. 
+Odpovídej stručně a jasně česky. 
+Pokud ti je poskytnut kontext z dokumentů, použij ho k přesné odpovědi. 
+Pokud neznáš odpověď z kontextu, odpověz podle svých znalostí, ale upozorni na to."""
 SAMPLE_RATE = 16000
 # ========================================================
+
+# Initialize RAG
+rag_retriever = initialize_rag()
 
 # UI Setup
 console = Console()
@@ -174,15 +182,22 @@ def get_llm_response(text):
     ui_state.state = "THINKING (LLM)"
     ui_state.llm_response = "Thinking..."
     update_ui()
+    
+    # Retrieve relevant context
+    context_docs = rag_retriever.invoke(text)
+    context_text = "\n\n".join([doc.page_content for doc in context_docs])
+    
+    prompt = f"Kontext z dokumentů školy:\n{context_text}\n\nOtázka uživatele: {text}"
+    
     try:
         response = nvidia_client.chat.completions.create(
             model=LLM_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": text}
+                {"role": "user", "content": prompt}
             ],
             temperature=0.7,
-            max_tokens=150
+            max_tokens=250
         )
         answer = response.choices[0].message.content
         ui_state.llm_response = answer
