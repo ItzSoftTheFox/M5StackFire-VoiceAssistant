@@ -63,6 +63,7 @@ class UIState:
         self.state = "IDLE"
         self.stt_text = "..."
         self.llm_response = "..."
+        self.sources = []
         self.last_sync = "Never"
         self.error = None
 
@@ -92,6 +93,11 @@ def get_status_renderable():
     report_table.add_column()
     report_table.add_row("User Said:", f"[bold blue]{ui_state.stt_text}[/]")
     report_table.add_row("AI Response:", f"[bold green]{ui_state.llm_response}[/]")
+    
+    if ui_state.sources:
+        source_text = ", ".join([os.path.basename(s) for s in list(set(ui_state.sources))])
+        report_table.add_row("Sources:", f"[dim italic yellow]{source_text}[/]")
+
     table.add_row(Panel(report_table, title="Real-time Report", border_style="yellow"))
 
     table.add_row(Panel(f"[bold cyan]Port:[/][white] {SERIAL_PORT} [dim]({BAUD_RATE})[/]\n[bold cyan]Last Sync:[/] {ui_state.last_sync}", title="Telemetry"))
@@ -181,11 +187,14 @@ def process_audio_stt(raw_pcm_data):
 def get_llm_response(text):
     ui_state.state = "THINKING (LLM)"
     ui_state.llm_response = "Thinking..."
+    ui_state.sources = [] # Reset sources
     update_ui()
     
     # Retrieve relevant context
     context_docs = rag_retriever.invoke(text)
+    ui_state.sources = [doc.metadata.get('source') for doc in context_docs if doc.metadata.get('source')]
     context_text = "\n\n".join([doc.page_content for doc in context_docs])
+    update_ui() # Show sources immediately
     
     prompt = f"Kontext z dokumentů školy:\n{context_text}\n\nOtázka uživatele: {text}"
     

@@ -122,7 +122,7 @@ void drawUI(State state) {
         case THINKING:
             accentColor = M5.Display.color565(10, 132, 255); // iOS Blue
             statusText = "THINKING";
-            subText = "Processing AI response";
+            subText = "Searching documents...";
             break;
         case SPEAKING:
             accentColor = M5.Display.color565(48, 209, 88); // iOS Green
@@ -152,7 +152,6 @@ void drawUI(State state) {
         M5.Display.setFont(&fonts::FreeSansBold9pt7b);
         M5.Display.drawString("[A]", 65, 225);
     } else {
-        // Show Cancel hint during active states
         M5.Display.setTextColor(M5.Display.color565(150, 150, 150));
         M5.Display.setTextDatum(bottom_center);
         M5.Display.setFont(&fonts::FreeSansBold9pt7b);
@@ -160,6 +159,30 @@ void drawUI(State state) {
     }
 
     M5.Display.endWrite();
+}
+
+// Add a separate function for continuous UI updates (like animations)
+void updateDynamicUI() {
+    if (current_state == THINKING) {
+        static int scan_x = 30;
+        static int direction = 2;
+        static uint32_t last_anim = 0;
+
+        if (millis() - last_anim > 30) {
+            last_anim = millis();
+            
+            M5.Display.startWrite();
+            // Erase old scan line area within the card
+            M5.Display.fillRect(30, 125, 260, 4, M5.Display.color565(36, 36, 38));
+            
+            // Draw new scan line
+            scan_x += direction;
+            if (scan_x > 260 || scan_x < 30) direction *= -1;
+            
+            M5.Display.fillRoundRect(scan_x, 125, 30, 4, 2, M5.Display.color565(10, 132, 255));
+            M5.Display.endWrite();
+        }
+    }
 }
 
 void drawError(const char* msg) {
@@ -218,6 +241,7 @@ void setup() {
 void loop() {
     M5.update();
     updateLEDs();
+    updateDynamicUI();
 
     // GLOBAL CANCEL: Button C resets to IDLE from any active state
     if (M5.BtnC.wasPressed() && current_state != IDLE) {

@@ -5,3 +5,8 @@
 .vscode/ipch
 .env
 venv
+pc_gateway/venv
+pc_gateway/chroma_db/
+pc_gateway/__pycache__/
+*.wav
+*.mp3
