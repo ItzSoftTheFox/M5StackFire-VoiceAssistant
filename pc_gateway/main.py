@@ -218,56 +218,56 @@ def get_llm_response(text):
         update_ui()
         return "I am sorry, there was an error in my neural network."
 
-async def generate_tts_pcm(text):
+async def stream_tts_to_m5(ser, text):
     ui_state.state = "SPEAKING (TTS)"
     update_ui()
+    
     try:
+        # Step 1: Generate all audio from edge-tts
         communicate = edge_tts.Communicate(text, VOICE)
-        mp3_data = io.BytesIO()
+        audio_data = b""
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
-                mp3_data.write(chunk["data"])
+                audio_data += chunk["data"]
         
-        mp3_bytes = mp3_data.getvalue()
-        if not mp3_bytes:
-            return None
+        if not audio_data:
+            return
 
-        command = [
-            'ffmpeg', '-y', '-i', 'pipe:0', 
-            '-af', 'volume=20dB,loudnorm=I=-16:TP=-1.5:LRA=11', 
+        ui_state.state = "SPEAKING (CONVERTING)"
+        update_ui()
+
+        # Step 2: Convert to PCM using FFmpeg (all at once)
+        process = await asyncio.create_subprocess_exec(
+            'ffmpeg', '-y', '-i', 'pipe:0',
+            '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
             '-f', 's16le', '-acodec', 'pcm_s16le',
-            '-ar', str(SAMPLE_RATE), '-ac', '1', 'pipe:1'
-        ]
+            '-ar', str(SAMPLE_RATE), '-ac', '1', 'pipe:1',
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
         
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        pcm_data, err = process.communicate(input=mp3_bytes)
+        stdout, stderr = await process.communicate(input=audio_data)
         
         if process.returncode != 0:
-            ui_state.error = f"FFmpeg Error: {err.decode()}"
-            update_ui()
-            return None
+            print(f"FFmpeg Error: {stderr.decode()}")
+            return
             
         ui_state.state = "SPEAKING (UPLOAD)"
         update_ui()
-        return pcm_data
+
+        # Step 3: Send to M5 using CMD:PLAY (Buffered method)
+        total_size = len(stdout)
+        ser.write(f"CMD:PLAY:{total_size}\n".encode('utf-8'))
+        ser.write(stdout)
+        ser.flush()
+        
+        ui_state.state = "SPEAKING"
+        update_ui()
+            
     except Exception as e:
         ui_state.error = f"TTS Error: {str(e)}"
         update_ui()
-        return None
-
-def send_to_m5(ser, pcm_data):
-    if not pcm_data:
-        return
-    
-    header = f"CMD:PLAY:{len(pcm_data)}\n".encode('utf-8')
-    ser.write(header)
-    
-    chunk_size = 1024
-    for i in range(0, len(pcm_data), chunk_size):
-        ser.write(pcm_data[i:i+chunk_size])
-        time.sleep(0.001)
-    
-    ser.flush()
 
 async def main_loop():
     global live_ui
@@ -307,16 +307,17 @@ async def main_loop():
                             bytes_to_read = int(line.split(":")[1])
                             
                             raw_audio = b''
-                            start_time = time.time()
+                            last_chunk_time = time.time()
                             while len(raw_audio) < bytes_to_read:
                                 chunk = ser.read(min(bytes_to_read - len(raw_audio), 4096))
                                 if not chunk:
-                                    if time.time() - start_time > 5:
+                                    if time.time() - last_chunk_time > 5:
                                         ui_state.error = "Audio Read Timeout"
                                         update_ui()
                                         break
                                     continue
                                 raw_audio += chunk
+                                last_chunk_time = time.time()
                             
                             if len(raw_audio) < bytes_to_read:
                                 continue
@@ -335,15 +336,8 @@ async def main_loop():
                                 update_ui()
                                 continue
                             
-                            # Step 3: TTS Generation
-                            pcm_response = await generate_tts_pcm(answer)
-                            if not pcm_response or is_cancelled(ser):
-                                ui_state.state = "IDLE"
-                                update_ui()
-                                continue
-                            
-                            # Step 4: Final Upload
-                            send_to_m5(ser, pcm_response)
+                            # Step 3: Stream TTS to M5
+                            await stream_tts_to_m5(ser, answer)
                             
                             ui_state.state = "IDLE"
                             update_ui()
