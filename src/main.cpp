@@ -248,7 +248,7 @@ void setup() {
     // M5Stack Fire LEDs are powered through the Speaker system.
     // We keep Speaker initialized but set volume to 0 when not in use.
     M5.Speaker.begin();
-    M5.Speaker.setVolume(0);
+    M5.Speaker.end();
     M5.Speaker.setChannelVolume(0, 255); // Channel 0 max volume
 
     // Allocate PSRAM buffer
@@ -289,7 +289,7 @@ void loop() {
         
         // Stop playback
         M5.Speaker.stop();
-        M5.Speaker.setVolume(0);
+        M5.Speaker.end();
         
         // Notify PC
         Serial.println("CMD:CANCEL");
@@ -380,7 +380,7 @@ void loop() {
             Serial.println("DEBUG: Playback finished, returning to IDLE");
 
             Serial.setTimeout(1000); 
-            M5.Speaker.setVolume(0);
+            M5.Speaker.end();
             timerAlarmEnable(timer);
             current_state = IDLE;
             drawUI(IDLE);
@@ -401,7 +401,16 @@ void loop() {
                 timerAlarmDisable(timer);
                 current_state = SPEAKING;
                 drawUI(SPEAKING);
+                
+                // Smooth fade in to prevent pop
+                M5.Speaker.begin();
+                M5.Speaker.setVolume(0);
+                for(int v = 0; v <= 200; v += 10) {
+                    M5.Speaker.setVolume(v);
+                    delay(2);
+                }
                 M5.Speaker.setVolume(200);
+                
                 sample_index = 0; // Reset our buffer pointer for the new response
             }
             
@@ -435,16 +444,52 @@ void loop() {
             }
             
             // IMPORTANT: We do NOT wait here. We return to the loop to listen for more CMD:PLAY
+        } else if (line == "CMD:DONE") {
+            if (current_state == SPEAKING) {
+                // Wait for the remaining audio to finish playing naturally
+                while (M5.Speaker.isPlaying(0)) {
+                    delay(10);
+                    M5.update();
+                    updateLEDs();
+                }
+                
+                // Smooth fade out to prevent pop
+                for(int v = 200; v >= 0; v -= 5) {
+                    M5.Speaker.setVolume(v);
+                    delay(2);
+                }
+                M5.Speaker.end(); // Completely power off the speaker hardware to block USB noise
+                
+                timerAlarmEnable(timer);
+                current_state = IDLE;
+                drawUI(IDLE);
+                sample_index = 0;
+            }
         }
     }
 
-    // STATE TRANSITION: Return to IDLE when speaker is finished
-    if (current_state == SPEAKING && !M5.Speaker.isPlaying()) {
-        M5.Speaker.setVolume(0);
-        timerAlarmEnable(timer);
-        current_state = IDLE;
-        drawUI(IDLE);
-        sample_index = 0;
+    // STATE TRANSITION: Timeout for SPEAKING if no data arrives and queue is empty for a long time
+    static uint32_t speaking_idle_time = 0;
+    if (current_state == SPEAKING) {
+        if (!M5.Speaker.isPlaying(0)) {
+            if (speaking_idle_time == 0) {
+                speaking_idle_time = millis();
+            } else if (millis() - speaking_idle_time > 10000) { // 10 seconds timeout fallback
+                // Smooth fade out
+                for(int v = 200; v >= 0; v -= 5) {
+                    M5.Speaker.setVolume(v);
+                    delay(2);
+                }
+                M5.Speaker.end(); // Completely power off the speaker hardware to block USB noise
+                timerAlarmEnable(timer);
+                current_state = IDLE;
+                drawUI(IDLE);
+                sample_index = 0;
+                speaking_idle_time = 0;
+            }
+        } else {
+            speaking_idle_time = 0;
+        }
     }
 
     // STATE TRANSITION: IDLE -> LISTENING

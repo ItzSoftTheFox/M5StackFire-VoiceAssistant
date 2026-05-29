@@ -348,6 +348,10 @@ async def main_loop():
                                 if success is False:
                                     break
                             
+                            if not is_cancelled(ser):
+                                ser.write("CMD:DONE\n".encode('utf-8'))
+                                ser.flush()
+                            
                             if ui_state.state != "IDLE":
                                 ui_state.state = "IDLE"
                                 update_ui()
