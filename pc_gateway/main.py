@@ -184,19 +184,22 @@ def process_audio_stt(raw_pcm_data):
         update_ui()
         return None
 
-def get_llm_response(text):
+async def get_llm_responses(text):
+    """Streams tokens and yields sentences. One-by-one flow."""
     ui_state.state = "THINKING (LLM)"
-    ui_state.llm_response = "Thinking..."
-    ui_state.sources = [] # Reset sources
+    ui_state.llm_response = ""
+    ui_state.sources = []
     update_ui()
     
-    # Retrieve relevant context
     context_docs = rag_retriever.invoke(text)
     ui_state.sources = [doc.metadata.get('source') for doc in context_docs if doc.metadata.get('source')]
     context_text = "\n\n".join([doc.page_content for doc in context_docs])
-    update_ui() # Show sources immediately
+    update_ui()
     
     prompt = f"Kontext z dokumentů školy:\n{context_text}\n\nOtázka uživatele: {text}"
+    
+    sentence_buffer = ""
+    full_response = ""
     
     try:
         response = nvidia_client.chat.completions.create(
@@ -206,24 +209,40 @@ def get_llm_response(text):
                 {"role": "user", "content": prompt}
             ],
             temperature=0.7,
-            max_tokens=250
+            max_tokens=250,
+            stream=True
         )
-        answer = response.choices[0].message.content
-        ui_state.llm_response = answer
-        add_to_history("[bold green]AI[/]", answer)
-        update_ui()
-        return answer
+
+        for chunk in response:
+            if chunk.choices[0].delta.content:
+                token = chunk.choices[0].delta.content
+                sentence_buffer += token
+                full_response += token
+                ui_state.llm_response = full_response
+                update_ui()
+                
+                # Check for sentence enders
+                if any(punct in token for punct in [".", "!", "?", "\n"]):
+                    sentence = sentence_buffer.strip()
+                    if sentence:
+                        yield sentence
+                        sentence_buffer = ""
+        
+        if sentence_buffer.strip():
+            yield sentence_buffer.strip()
+            
+        add_to_history("[bold green]AI[/]", full_response)
     except Exception as e:
         ui_state.error = f"LLM Error: {str(e)}"
         update_ui()
-        return "I am sorry, there was an error in my neural network."
+        yield "Omlouvám se, došlo k chybě."
 
 async def stream_tts_to_m5(ser, text):
+    """Generates audio for a single sentence and uploads it to M5."""
     ui_state.state = "SPEAKING (TTS)"
     update_ui()
     
     try:
-        # Step 1: Generate all audio from edge-tts
         communicate = edge_tts.Communicate(text, VOICE)
         audio_data = b""
         async for chunk in communicate.stream():
@@ -236,7 +255,6 @@ async def stream_tts_to_m5(ser, text):
         ui_state.state = "SPEAKING (CONVERTING)"
         update_ui()
 
-        # Step 2: Convert to PCM using FFmpeg (all at once)
         process = await asyncio.create_subprocess_exec(
             'ffmpeg', '-y', '-i', 'pipe:0',
             '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
@@ -250,13 +268,12 @@ async def stream_tts_to_m5(ser, text):
         stdout, stderr = await process.communicate(input=audio_data)
         
         if process.returncode != 0:
-            print(f"FFmpeg Error: {stderr.decode()}")
             return
             
         ui_state.state = "SPEAKING (UPLOAD)"
         update_ui()
 
-        # Step 3: Send to M5 using CMD:PLAY (Buffered method)
+        # Send to M5
         total_size = len(stdout)
         ser.write(f"CMD:PLAY:{total_size}\n".encode('utf-8'))
         ser.write(stdout)
@@ -329,15 +346,10 @@ async def main_loop():
                                 update_ui()
                                 continue
                             
-                            # Step 2: LLM Response
-                            answer = get_llm_response(text)
-                            if not answer or is_cancelled(ser):
-                                ui_state.state = "IDLE"
-                                update_ui()
-                                continue
-                            
-                            # Step 3: Stream TTS to M5
-                            await stream_tts_to_m5(ser, answer)
+                            # Step 2 & 3: Stable Sequential Sentence Processing
+                            async for sentence in get_llm_responses(text):
+                                if is_cancelled(ser): break
+                                await stream_tts_to_m5(ser, sentence)
                             
                             ui_state.state = "IDLE"
                             update_ui()

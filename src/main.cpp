@@ -386,8 +386,8 @@ void loop() {
             current_state = IDLE;
             drawUI(IDLE);
         } else if (line.startsWith("CMD:PLAY:")) {
-            // Only accept playback if we are actually waiting for it (THINKING)
-            if (current_state != THINKING) {
+            // Only accept playback if we are actually waiting for it (THINKING or SPEAKING)
+            if (current_state != THINKING && current_state != SPEAKING) {
                 // Ignore audio if we were cancelled or are in another state
                 int bytes_to_skip = line.substring(9).toInt();
                 while (bytes_to_skip > 0) {
@@ -397,39 +397,45 @@ void loop() {
                 return;
             }
 
-            // Disable mic timer during playback
-            timerAlarmDisable(timer);
-            
-            int bytes_to_receive = line.substring(9).toInt();
-            current_state = SPEAKING;
-            drawUI(SPEAKING);
-            
-            uint8_t* play_buffer = (uint8_t*)malloc(bytes_to_receive);
-            if (play_buffer) {
-                int received = Serial.readBytes(play_buffer, bytes_to_receive);
-                
-                if (received > 0) {
-                    M5.Speaker.setVolume(200);
-                    
-                    M5.Speaker.playRaw((int16_t*)play_buffer, received / 2, SAMPLE_RATE, false, 1, 0, true);
-                    
-                    while (M5.Speaker.isPlaying()) {
-                        delay(10);
-                        M5.update();
-                        updateLEDs(); // Keep LEDs animating during playback
-                    }
-                    
-                    // SILENCE SPEAKER (But keep it "begun" for LEDs)
-                    M5.Speaker.setVolume(0);
-                }
-                free(play_buffer);
+            // Transition to SPEAKING on first slice
+            if (current_state == THINKING) {
+                timerAlarmDisable(timer);
+                current_state = SPEAKING;
+                drawUI(SPEAKING);
+                M5.Speaker.setVolume(200);
+                sample_index = 0; // Reset our buffer pointer for the new response
             }
             
-            // Re-enable timer
-            timerAlarmEnable(timer);
-            current_state = IDLE;
-            drawUI(IDLE);
+            int bytes_to_receive = line.substring(9).toInt();
+            
+            // Safety check: ensure we don't exceed the 4MB buffer
+            if (sample_index * sizeof(int16_t) + bytes_to_receive > BUFFER_SIZE) {
+                Serial.println("DEBUG: Buffer full, resetting pointer");
+                sample_index = 0;
+            }
+
+            // Read directly into PSRAM buffer at the current offset
+            int received = Serial.readBytes((uint8_t*)(audio_buffer) + (sample_index * sizeof(int16_t)), bytes_to_receive);
+            
+            if (received > 0) {
+                // Play the new slice (add to speaker queue)
+                M5.Speaker.playRaw(audio_buffer + sample_index, received / 2, SAMPLE_RATE, false, 1, 0, false);
+                
+                // Advance the pointer so the NEXT CMD:PLAY doesn't overwrite this one
+                sample_index += (received / 2);
+            }
+            
+            // IMPORTANT: We do NOT wait here. We return to the loop to listen for more CMD:PLAY
         }
+    }
+
+    // STATE TRANSITION: Return to IDLE when speaker is finished
+    if (current_state == SPEAKING && !M5.Speaker.isPlaying()) {
+        M5.Speaker.setVolume(0);
+        timerAlarmEnable(timer);
+        current_state = IDLE;
+        drawUI(IDLE);
+        sample_index = 0;
     }
 
     // STATE TRANSITION: IDLE -> LISTENING
