@@ -13,11 +13,8 @@ from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
 from rich.live import Live
-from rich.layout import Layout
 from rich.table import Table
 from rich.text import Text
-from rich.status import Status
-from rich.columns import Columns
 from datetime import datetime
 
 from rag_engine import initialize_rag
@@ -42,21 +39,7 @@ rag_retriever = initialize_rag()
 
 # UI Setup
 console = Console()
-history = []
 live_ui = None  # Global reference for real-time updates
-
-def create_layout() -> Layout:
-    layout = Layout()
-    layout.split_column(
-        Layout(name="header", size=3),
-        Layout(name="main"),
-        Layout(name="footer", size=3)
-    )
-    layout["main"].split_row(
-        Layout(name="status_panel", ratio=1),
-        Layout(name="history_panel", ratio=2)
-    )
-    return layout
 
 class UIState:
     def __init__(self):
@@ -65,7 +48,6 @@ class UIState:
         self.llm_response = "..."
         self.sources = []
         self.last_sync = "Never"
-        self.error = None
 
 ui_state = UIState()
 
@@ -75,8 +57,10 @@ def get_status_renderable():
         "LISTENING": "bold red",
         "THINKING (STT)": "bold cyan",
         "THINKING (LLM)": "bold cyan",
+        "SPEAKING (CONVERTING)": "bold magenta",
         "SPEAKING (TTS)": "bold green",
         "SPEAKING (UPLOAD)": "bold green",
+        "SPEAKING": "bold green",
         "ERROR": "bold red"
     }
     color = state_colors.get(ui_state.state, "white")
@@ -98,41 +82,29 @@ def get_status_renderable():
         source_text = ", ".join([os.path.basename(s) for s in list(set(ui_state.sources))])
         report_table.add_row("Sources:", f"[dim italic yellow]{source_text}[/]")
 
-    table.add_row(Panel(report_table, title="Real-time Report", border_style="yellow"))
+    table.add_row(Panel(report_table, title="Current Operation", border_style="yellow"))
 
-    table.add_row(Panel(f"[bold cyan]Port:[/][white] {SERIAL_PORT} [dim]({BAUD_RATE})[/]\n[bold cyan]Last Sync:[/] {ui_state.last_sync}", title="Telemetry"))
-    
-    if ui_state.error:
-        table.add_row(Panel(f"[bold red]{ui_state.error}", title="System Error", border_style="red"))
+    table.add_row(f"[bold cyan]Port:[/][white] {SERIAL_PORT} [dim]({BAUD_RATE})[/]  •  [bold cyan]Last Sync:[/] {ui_state.last_sync}")
         
     return table
 
-def get_history_renderable():
-    table = Table(show_header=True, header_style="bold magenta", expand=True, box=None)
-    table.add_column("Time", style="dim", width=10)
-    table.add_column("Source", width=10)
-    table.add_column("Message")
-    
-    # Show last 8 messages
-    for msg in history[-8:]:
-        table.add_row(msg['time'], msg['source'], msg['text'])
-    
-    return Panel(table, title="Conversation Logs", border_style="magenta")
-
 def update_ui():
     if live_ui:
-        layout = create_layout()
-        layout["header"].update(Panel(Text("M5STACK AI VOICE ASSISTANT GATEWAY v2.0", justify="center", style="bold yellow"), border_style="yellow"))
-        layout["footer"].update(Panel(Text("Active Connection established • Monitoring Serial Data", justify="center", style="dim"), border_style="dim"))
-        layout["status_panel"].update(get_status_renderable())
-        layout["history_panel"].update(get_history_renderable())
-        live_ui.update(layout)
+        live_ui.update(get_status_renderable())
         live_ui.refresh()
 
-def add_to_history(source, text):
+def print_message(source, text, style="white"):
     now = datetime.now().strftime("%H:%M:%S")
-    history.append({"time": now, "source": source, "text": text})
     ui_state.last_sync = now
+    
+    title = f"[{style}]{source}[/] - [dim]{now}[/]"
+    console.print(Panel(text, title=title, border_style=style, expand=False))
+    update_ui()
+
+def print_error(error_msg):
+    now = datetime.now().strftime("%H:%M:%S")
+    ui_state.last_sync = now
+    console.print(Panel(error_msg, title=f"[bold red]ERROR[/] - [dim]{now}[/]", border_style="red", expand=False))
     update_ui()
 
 # Clients
@@ -176,12 +148,12 @@ def process_audio_stt(raw_pcm_data):
             language="cs"
         )
         ui_state.stt_text = transcription.text
-        add_to_history("[bold blue]USER[/]", transcription.text)
+        print_message("USER", transcription.text, style="bold blue")
         update_ui()
         return transcription.text
     except Exception as e:
-        ui_state.error = f"STT Error: {str(e)}"
-        update_ui()
+        ui_state.state = "ERROR"
+        print_error(f"STT Error: {str(e)}")
         return None
 
 async def get_llm_responses(text):
@@ -231,10 +203,10 @@ async def get_llm_responses(text):
         if sentence_buffer.strip():
             yield sentence_buffer.strip()
             
-        add_to_history("[bold green]AI[/]", full_response)
+        print_message("AI", full_response, style="bold green")
     except Exception as e:
-        ui_state.error = f"LLM Error: {str(e)}"
-        update_ui()
+        ui_state.state = "ERROR"
+        print_error(f"LLM Error: {str(e)}")
         yield "Omlouvám se, došlo k chybě."
 
 async def stream_tts_to_m5(ser, text):
@@ -268,6 +240,7 @@ async def stream_tts_to_m5(ser, text):
         stdout, stderr = await process.communicate(input=audio_data)
         
         if process.returncode != 0:
+            print_error(f"FFmpeg Error: {stderr.decode('utf-8', errors='ignore')}")
             return
             
         ui_state.state = "SPEAKING (UPLOAD)"
@@ -281,25 +254,46 @@ async def stream_tts_to_m5(ser, text):
         
         ui_state.state = "SPEAKING"
         update_ui()
+
+        # Wait for ACK to ensure M5Stack queue has space for the next sentence
+        start_wait = time.time()
+        while time.time() - start_wait < 30: # 30s max timeout for long sentences
+            if ser.in_waiting > 0:
+                line = ser.readline().decode('utf-8', errors='ignore').strip()
+                if line == "ACK":
+                    return True
+                elif line == "CMD:CANCEL":
+                    ui_state.state = "IDLE"
+                    ui_state.stt_text = "CANCELLED"
+                    update_ui()
+                    print_message("SYSTEM", "Conversation cancelled by user.", style="bold yellow")
+                    return False
+            await asyncio.sleep(0.01)
+            
+        print_error("Timeout waiting for ACK from M5Stack")
+        return False
             
     except Exception as e:
-        ui_state.error = f"TTS Error: {str(e)}"
-        update_ui()
+        ui_state.state = "ERROR"
+        print_error(f"TTS Error: {str(e)}")
+        return False
 
 async def main_loop():
     global live_ui
-    with Live(auto_refresh=False) as live:
+    
+    console.print(Panel(Text("M5STACK AI VOICE ASSISTANT GATEWAY v2.0", justify="center", style="bold yellow"), border_style="yellow"))
+    console.print(Text("Starting...", style="dim"))
+    
+    with Live(get_status_renderable(), console=console, auto_refresh=False) as live:
         live_ui = live
         try:
             ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=2)
             ser.reset_input_buffer()
             ser.reset_output_buffer()
-            ui_state.error = None
             update_ui()
         except Exception as e:
             ui_state.state = "ERROR"
-            ui_state.error = f"Could not open port: {e}"
-            update_ui()
+            print_error(f"Could not open port: {e}")
             return
 
         while True:
@@ -318,6 +312,7 @@ async def main_loop():
                         ui_state.stt_text = "CANCELLED"
                         ui_state.llm_response = "..."
                         update_ui()
+                        print_message("SYSTEM", "Conversation cancelled by user.", style="bold yellow")
                     
                     elif line.startswith("AUDIO:"):
                         try:
@@ -329,8 +324,8 @@ async def main_loop():
                                 chunk = ser.read(min(bytes_to_read - len(raw_audio), 4096))
                                 if not chunk:
                                     if time.time() - last_chunk_time > 5:
-                                        ui_state.error = "Audio Read Timeout"
-                                        update_ui()
+                                        ui_state.state = "ERROR"
+                                        print_error("Audio Read Timeout")
                                         break
                                     continue
                                 raw_audio += chunk
@@ -349,26 +344,28 @@ async def main_loop():
                             # Step 2 & 3: Stable Sequential Sentence Processing
                             async for sentence in get_llm_responses(text):
                                 if is_cancelled(ser): break
-                                await stream_tts_to_m5(ser, sentence)
+                                success = await stream_tts_to_m5(ser, sentence)
+                                if success is False:
+                                    break
                             
-                            ui_state.state = "IDLE"
-                            update_ui()
+                            if ui_state.state != "IDLE":
+                                ui_state.state = "IDLE"
+                                update_ui()
 
                         except Exception as e:
-                            ui_state.error = f"Processing Error: {e}"
-                            update_ui()
+                            ui_state.state = "ERROR"
+                            print_error(f"Processing Error: {e}")
                 
                 await asyncio.sleep(0.01)
             except serial.SerialException as e:
                 ui_state.state = "ERROR"
-                ui_state.error = f"Connection Lost: {e}"
-                update_ui()
+                print_error(f"Connection Lost: {e}")
                 await asyncio.sleep(2)
                 try:
                     ser.close()
                     ser.open()
-                    ui_state.error = None
-                    update_ui()
+                    ui_state.state = "IDLE"
+                    print_message("SYSTEM", "Connection Restored", style="bold green")
                 except:
                     pass
 

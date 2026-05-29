@@ -28,16 +28,15 @@ void updateLEDs() {
             break;
 
         case LISTENING:
-            // High-contrast Ocean Wave
+            // High-contrast Red Wave
             for (int i = 0; i < NUM_LEDS; i++) {
                 // (i * 30) makes the wave more 'compressed' so you see more color variation
                 // wave_offset * 2 makes it slightly faster than the idle pulse
                 uint8_t wave = sin8((i * 30) + (wave_offset * 2)); 
                 
-                // Map from Deep Blue/Black to Bright Cyan
-                uint8_t g = map(wave, 0, 255, 0, 180); 
-                uint8_t b = map(wave, 0, 255, 30, 255);
-                leds[i] = CRGB(0, g, b);
+                // Map from Dark Red to Bright Red
+                uint8_t r = map(wave, 0, 255, 30, 255); 
+                leds[i] = CRGB(r, 0, 0);
             }
             break;
 
@@ -418,11 +417,21 @@ void loop() {
             int received = Serial.readBytes((uint8_t*)(audio_buffer) + (sample_index * sizeof(int16_t)), bytes_to_receive);
             
             if (received > 0) {
+                // Wait for space in speaker queue to prevent dropping chunks
+                while (M5.Speaker.isPlaying(0) >= 2) {
+                    delay(5);
+                    M5.update();
+                    updateLEDs();
+                }
+
                 // Play the new slice (add to speaker queue)
                 M5.Speaker.playRaw(audio_buffer + sample_index, received / 2, SAMPLE_RATE, false, 1, 0, false);
                 
                 // Advance the pointer so the NEXT CMD:PLAY doesn't overwrite this one
                 sample_index += (received / 2);
+
+                // ACK this chunk so PC can send next one
+                Serial.println("ACK");
             }
             
             // IMPORTANT: We do NOT wait here. We return to the loop to listen for more CMD:PLAY
