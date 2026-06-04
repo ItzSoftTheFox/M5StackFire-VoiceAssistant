@@ -71,7 +71,7 @@ volatile bool is_recording = false;
 
 uint32_t last_voice_time = 0;
 bool voice_detected = false;
-const int VAD_THRESHOLD = 4000; // Adjust based on environment noise
+const int VAD_THRESHOLD = 5000; // Adjust based on environment noise
 const uint32_t SILENCE_TIMEOUT = 1500; // 1.5 seconds of silence to stop
 
 hw_timer_t * timer = NULL;
@@ -249,6 +249,7 @@ void setup() {
     // We keep Speaker initialized but set volume to 0 when not in use.
     M5.Speaker.begin();
     M5.Speaker.end();
+    dacWrite(25, 0); // Kill DAC hiss
     M5.Speaker.setChannelVolume(0, 255); // Channel 0 max volume
 
     // Allocate PSRAM buffer
@@ -315,7 +316,15 @@ void loop() {
             timerAlarmDisable(timer);
             current_state = SPEAKING;
             drawUI(SPEAKING);
-            M5.Speaker.setVolume(200);
+            
+            // Smooth fade in
+            M5.Speaker.begin();
+            M5.Speaker.setVolume(0);
+            for(int v = 0; v <= 255; v += 15) {
+                M5.Speaker.setVolume(v);
+                delay(2);
+            }
+            M5.Speaker.setVolume(255);
 
             uint32_t bytes_received = 0;
             Serial.setTimeout(5000); 
@@ -377,10 +386,18 @@ void loop() {
                 M5.update();
                 updateLEDs();
             }
+            
+            // Smooth fade out
+            for(int v = 255; v >= 0; v -= 15) {
+                M5.Speaker.setVolume(v);
+                delay(2);
+            }
+            M5.Speaker.end();
+            dacWrite(25, 0); 
+            
             Serial.println("DEBUG: Playback finished, returning to IDLE");
 
             Serial.setTimeout(1000); 
-            M5.Speaker.end();
             timerAlarmEnable(timer);
             current_state = IDLE;
             drawUI(IDLE);
@@ -405,11 +422,11 @@ void loop() {
                 // Smooth fade in to prevent pop
                 M5.Speaker.begin();
                 M5.Speaker.setVolume(0);
-                for(int v = 0; v <= 200; v += 10) {
+                for(int v = 0; v <= 255; v += 15) {
                     M5.Speaker.setVolume(v);
                     delay(2);
                 }
-                M5.Speaker.setVolume(200);
+                M5.Speaker.setVolume(255);
                 
                 sample_index = 0; // Reset our buffer pointer for the new response
             }
@@ -452,13 +469,13 @@ void loop() {
                     M5.update();
                     updateLEDs();
                 }
-                
                 // Smooth fade out to prevent pop
-                for(int v = 200; v >= 0; v -= 5) {
+                for(int v = 255; v >= 0; v -= 15) {
                     M5.Speaker.setVolume(v);
                     delay(2);
                 }
                 M5.Speaker.end(); // Completely power off the speaker hardware to block USB noise
+                dacWrite(25, 0); 
                 
                 timerAlarmEnable(timer);
                 current_state = IDLE;
@@ -475,12 +492,14 @@ void loop() {
             if (speaking_idle_time == 0) {
                 speaking_idle_time = millis();
             } else if (millis() - speaking_idle_time > 10000) { // 10 seconds timeout fallback
-                // Smooth fade out
-                for(int v = 200; v >= 0; v -= 5) {
+                // Smooth fade out to prevent pop
+                for(int v = 255; v >= 0; v -= 15) {
                     M5.Speaker.setVolume(v);
                     delay(2);
                 }
                 M5.Speaker.end(); // Completely power off the speaker hardware to block USB noise
+                dacWrite(25, 0); 
+
                 timerAlarmEnable(timer);
                 current_state = IDLE;
                 drawUI(IDLE);
@@ -557,4 +576,3 @@ void loop() {
         Serial.flush(); 
     }
 }
-

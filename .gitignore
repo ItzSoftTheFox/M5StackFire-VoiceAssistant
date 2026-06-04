@@ -8,5 +8,7 @@ venv
 pc_gateway/venv
 pc_gateway/chroma_db/
 pc_gateway/__pycache__/
+pc_gateway/test.py 
+src/main.cpp.test
 *.wav
 *.mp3
