@@ -1,21 +1,45 @@
-# M5 Voice Assistant (M5audioprehravac)
+# 🎙️ M5 AI Voice Assistant
 
-A voice assistant project that turns an M5Stack Fire into a smart speaker interface, leveraging a PC-based gateway for powerful AI processing (STT, LLM, TTS).
+A sophisticated AI voice assistant project that turns an M5Stack Fire into a smart speaker interface, leveraging a PC-based gateway for powerful AI processing (STT, LLM, TTS) and RAG.
 
-## 🚀 Features
-- **Voice Interaction:** Press a button to talk to your M5Stack.
-- **AI Brain:** Powered by Groq (Whisper) for speech recognition and NVIDIA NIM (Llama 3) for logic.
-- **Natural Voice:** High-quality Czech/English speech synthesis via Edge-TTS.
-- **Fast Communication:** 921,600 baud serial connection for low-latency audio transfer.
+---
 
-## 🛠 Hardware Requirements
-- **M5Stack Fire** (specifically chosen for its PSRAM and analog microphone).
-- **USB-C Cable** for PC connection.
-- **Analog Microphone** on Pin 34 (built-in on M5Stack Fire).
+## ✨ Key Features
+
+- **Full Voice Interaction:** Single-button recording with automatic Voice Activity Detection (VAD) to sense when you've finished speaking.
+- **RAG (Retrieval-Augmented Generation):** The assistant has access to a local database of school documents (PDF, Markdown) for EDUCAnet Brno. It provides answers based on real data (study fields, regulations, schedules).
+- **Ultra-Low Latency:** 
+    - **Groq (Whisper)** for near-instant speech-to-text transcription.
+    - **Sentence-level Streaming:** The assistant begins speaking as soon as the first sentence is generated, without waiting for the full LLM response.
+- **Visual Feedback:** 
+    - Modern UI on the M5Stack display (cards, animated scanners, real-time mic level bar).
+    - LED state indication (IDLE, LISTENING, THINKING, SPEAKING) using FastLED.
+- **Robust Communication:** Custom protocol over Serial at 921,600 baud with flow control (ACK).
+
+---
+
+## 🛠️ Technical Implementation
+
+### 1. Firmware (M5Stack Fire)
+- **Sampling:** 16kHz, 16-bit PCM via the analog microphone (Pin 34).
+- **Memory:** Utilizes 4MB of PSRAM for audio buffering, allowing up to 30 seconds of recording.
+- **VAD (Voice Activity Detection):** Implemented on-device for immediate response to silence.
+- **Audio Output:** Integrated speaker with smooth volume fading (fade-in/out) to eliminate popping sounds.
+
+### 2. PC Gateway (Python)
+- **STT:** `whisper-large-v3` (via Groq Cloud) – high-speed transcription.
+- **LLM:** `llama-3.3-70b-instruct` (via NVIDIA NIM) – intelligent context-aware responses.
+- **TTS:** `edge-tts` (voice `cs-CZ-AntoninNeural`) – natural sounding voice normalized via FFmpeg.
+- **RAG Engine:** LangChain + ChromaDB with multilingual embeddings for efficient retrieval.
+
+---
 
 ## 📁 Project Structure
 - `/src`: ESP32 firmware (C++/Arduino) using PlatformIO and M5Unified.
 - `/pc_gateway`: Python bridge that handles the AI API calls and audio processing.
+- `/pc_gateway/documents`: Knowledge base for the RAG engine.
+
+---
 
 ## ⚙️ Installation & Setup
 
@@ -40,27 +64,12 @@ A voice assistant project that turns an M5Stack Fire into a smart speaker interf
    ```env
    GROQ_API_KEY=your_groq_key_here
    NVIDIA_API_KEY=your_nvidia_key_here
-   SERIAL_PORT=/dev/ttyACM0  # Adjust for your OS (e.g., COM3 on Windows)
+   SERIAL_PORT=/dev/ttyACM0  # Adjust for your OS
    ```
 
-## 🎮 How to Use
-1. Ensure the M5Stack is connected and the firmware is running.
-2. Start the PC Gateway:
-   ```bash
-   python main.py
-   ```
-3. Wait for "Gateway běží" message in the terminal.
-4. **Press Button A** on the M5Stack to start recording.
-5. Speak (default language is Czech).
-6. Wait for the "THINKING..." state to finish.
-7. The M5Stack will play the AI's response.
+## 💡 Agent's Feedback (My Words)
 
-## 🔧 Technical Details
-- **Audio Format:** 16kHz, 16-bit Mono PCM.
-- **Memory:** Uses PSRAM on the ESP32 to buffer audio before sending.
-- **STT:** `whisper-large-v3` (via Groq).
-- **LLM:** `llama-3.3-70b-instruct` (via NVIDIA NIM).
-- **TTS:** `edge-tts` (AntoninNeural) with FFmpeg normalization.
+The **Streaming Architecture** is the highlight of this project. By processing audio sentence-by-sentence, we've eliminated the typical "wait for response" frustration found in many IoT voice projects. The combination of **M5Stack's physical feedback** (LEDs/Display) and **RAG-driven intelligence** makes this a very capable platform for localized information assistants.
 
-## 📝 Note
-This project was developed for the **M5Stack Fire**. Other M5Stack models might require adjustments in `main.cpp` for microphone pin mapping or speaker initialization.
+---
+*Created by Gemini CLI for the M5audioprehravac project.*
