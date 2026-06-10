@@ -2,11 +2,17 @@ import serial
 import wave
 import io
 import os
+
+# Disable Hugging Face online checks to speed up startup
+os.environ['TRANSFORMERS_OFFLINE'] = '1'
+os.environ['HF_HUB_OFFLINE'] = '1'
+
 import asyncio
 import edge_tts
 import time
 from groq import AsyncGroq
 from openai import AsyncOpenAI
+from ollama import AsyncClient as OllamaClient
 from dotenv import load_dotenv
 
 from rich.console import Console
@@ -23,13 +29,20 @@ load_dotenv()
 SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyACM0')
 BAUD_RATE = 921600
 STT_MODEL = "whisper-large-v3"
-LLM_MODEL = "meta/llama-3.3-70b-instruct"
+LLM_MODEL_REMOTE = "meta/llama-3.3-70b-instruct"
+LLM_MODEL_LOCAL = "qwen3:8b" # Upgraded to 8B for better Czech grammar
 VOICE = "cs-CZ-AntoninNeural"
 SYSTEM_PROMPT = """Jsi přátelský hlasový asistent v M5Stacku pro školu EDUCAnet Brno. 
 Odpovídej stručně a jasně česky. 
 Pokud ti je poskytnut kontext z dokumentů, použij ho k přesné odpovědi. 
 Pokud neznáš odpověď z kontextu, odpověz podle svých znalostí, ale upozorni na to."""
 SAMPLE_RATE = 16000
+
+# === LLM STRATEGY ===
+# True = Try local Ollama first, fallback to NVIDIA if it fails or is slow
+# False = Always use NVIDIA
+USE_LOCAL_LLM = True
+# =====================
 
 # === AUDIO EQUALIZER SETTINGS ===
 # You can change these values to tune the sound quality.
@@ -51,6 +64,7 @@ class UIState:
         self.state = "IDLE"
         self.stt_text = "..."
         self.llm_response = "..."
+        self.llm_source = "N/A"
         self.sources = []
         self.last_sync = "Never"
 
@@ -79,10 +93,11 @@ def get_status_renderable():
     report_table.add_column()
     report_table.add_row("User Said:", f"[bold blue]{ui_state.stt_text}[/]")
     report_table.add_row("AI Response:", f"[bold green]{ui_state.llm_response}[/]")
+    report_table.add_row("LLM Source:", f"[bold yellow]{ui_state.llm_source}[/]")
     
     if ui_state.sources:
         source_text = ", ".join([os.path.basename(s) for s in list(set(ui_state.sources))])
-        report_table.add_row("Sources:", f"[dim italic yellow]{source_text}[/]")
+        report_table.add_row("Context Sources:", f"[dim italic yellow]{source_text}[/]")
 
     table.add_row(Panel(report_table, title="Current Operation", border_style="yellow"))
     table.add_row(f"[bold cyan]Port:[/][white] {SERIAL_PORT} [dim]({BAUD_RATE})[/]  •  [bold cyan]Last Sync:[/] {ui_state.last_sync}")
@@ -112,6 +127,7 @@ nvidia_client = AsyncOpenAI(
     base_url="https://integrate.api.nvidia.com/v1",
     api_key=os.getenv("NVIDIA_API_KEY")
 )
+ollama_client = OllamaClient()
 
 def is_cancelled(ser):
     if ser.in_waiting > 0:
@@ -164,10 +180,13 @@ async def process_audio_stt(raw_pcm_data):
 async def get_llm_responses(text, ser):
     ui_state.state = "THINKING (LLM)"
     ui_state.llm_response = ""
+    ui_state.llm_source = "SEARCHING..."
     ui_state.sources = []
     update_ui()
     
     context_docs = await rag_retriever.ainvoke(text)
+    if ui_state.state == "IDLE": return # Check if cancelled during RAG search
+    
     ui_state.sources = [doc.metadata.get('source') for doc in context_docs if doc.metadata.get('source')]
     context_text = "\n\n".join([doc.page_content for doc in context_docs])
     update_ui()
@@ -176,54 +195,99 @@ async def get_llm_responses(text, ser):
     sentence_buffer = ""
     full_response = ""
     
-    try:
-        response = await asyncio.wait_for(
-            nvidia_client.chat.completions.create(
-                model=LLM_MODEL,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.7,
-                max_tokens=250,
-                stream=True
-            ),
-            timeout=60.0
-        )
-
-        async for chunk in response:
-            if is_cancelled(ser):
-                raise asyncio.CancelledError()
-                
-            if chunk.choices[0].delta.content:
-                token = chunk.choices[0].delta.content
-                sentence_buffer += token
-                full_response += token
-                ui_state.llm_response = full_response
-                update_ui()
-                
-                if any(punct in token for punct in [".", "!", "?", "\n"]):
-                    sentence = sentence_buffer.strip()
-                    if sentence:
-                        yield sentence
-                        sentence_buffer = ""
-        
-        if sentence_buffer.strip():
-            yield sentence_buffer.strip()
+    # Dual LLM Logic
+    using_fallback = False
+    
+    if USE_LOCAL_LLM:
+        try:
+            ui_state.llm_source = f"LOCAL ({LLM_MODEL_LOCAL})"
+            update_ui()
             
-        print_message("AI", full_response, style="bold green")
-    except asyncio.TimeoutError:
-        ui_state.state = "ERROR"
-        print_error("LLM Error: API Timeout (Took more than 60s)")
-        yield "Omlouvám se, ale spojení se serverem vypršelo."
-    except asyncio.CancelledError:
-        pass
-    except Exception as e:
-        ui_state.state = "ERROR"
-        print_error(f"LLM Error: {str(e)}")
-        yield "Omlouvám se, došlo k chybě."
+            response = await asyncio.wait_for(
+                ollama_client.chat(
+                    model=LLM_MODEL_LOCAL,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt}
+                    ],
+                    stream=True
+                ),
+                timeout=60.0 # Increased timeout for local model
+            )
+
+            async for chunk in response:
+                if is_cancelled(ser) or ui_state.state == "IDLE": raise asyncio.CancelledError()
+                token = chunk['message']['content']
+                if token:
+                    sentence_buffer += token
+                    full_response += token
+                    ui_state.llm_response = full_response
+                    update_ui()
+                    
+                    if any(punct in token for punct in [".", "!", "?", "\n"]):
+                        sentence = sentence_buffer.strip()
+                        if sentence:
+                            yield sentence
+                            sentence_buffer = ""
+            
+            if sentence_buffer.strip(): yield sentence_buffer.strip()
+            print_message("AI (LOCAL)", full_response, style="bold green")
+            return # Local was successful
+            
+        except (Exception, asyncio.TimeoutError) as e:
+            console.print(f"[dim yellow]Local LLM failed or timed out, falling back to Remote... ({e})[/]")
+            using_fallback = True
+
+    # Remote Fallback (NVIDIA)
+    if not USE_LOCAL_LLM or using_fallback:
+        ui_state.llm_source = f"REMOTE ({LLM_MODEL_REMOTE})"
+        update_ui()
+        
+        try:
+            response = await asyncio.wait_for(
+                nvidia_client.chat.completions.create(
+                    model=LLM_MODEL_REMOTE,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt}
+                    ],
+                    temperature=0.7,
+                    max_tokens=250,
+                    stream=True
+                ),
+                timeout=60.0
+            )
+
+            async for chunk in response:
+                if is_cancelled(ser) or ui_state.state == "IDLE": raise asyncio.CancelledError()
+                if chunk.choices[0].delta.content:
+                    token = chunk.choices[0].delta.content
+                    sentence_buffer += token
+                    full_response += token
+                    ui_state.llm_response = full_response
+                    update_ui()
+                    
+                    if any(punct in token for punct in [".", "!", "?", "\n"]):
+                        sentence = sentence_buffer.strip()
+                        if sentence:
+                            yield sentence
+                            sentence_buffer = ""
+            
+            if sentence_buffer.strip(): yield sentence_buffer.strip()
+            print_message("AI (REMOTE)", full_response, style="bold green")
+            
+        except asyncio.TimeoutError:
+            ui_state.state = "ERROR"
+            print_error("LLM Error: API Timeout (Took more than 60s)")
+            yield "Omlouvám se, ale spojení se serverem vypršelo."
+        except asyncio.CancelledError: pass
+        except Exception as e:
+            ui_state.state = "ERROR"
+            print_error(f"LLM Error: {str(e)}")
+            yield "Omlouvám se, došlo k chybě."
 
 async def stream_tts_to_m5(ser, text):
+    if ui_state.state == "IDLE": return False # Don't start TTS if cancelled
     ui_state.state = "SPEAKING (TTS)"
     update_ui()
     
