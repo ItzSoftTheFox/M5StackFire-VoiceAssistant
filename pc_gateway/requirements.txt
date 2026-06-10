@@ -4,3 +4,12 @@ openai
 edge-tts
 groq
 rich
+langchain
+langchain_community
+langchain_huggingface
+langchain_text_splitters
+langchain-chroma
+chromadb
+sentence-transformers
+pypdf
+rank_bm25

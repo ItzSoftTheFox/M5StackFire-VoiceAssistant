@@ -4,10 +4,9 @@ import io
 import os
 import asyncio
 import edge_tts
-import subprocess
 import time
-from groq import Groq
-from openai import OpenAI
+from groq import AsyncGroq
+from openai import AsyncOpenAI
 from dotenv import load_dotenv
 
 from rich.console import Console
@@ -21,7 +20,6 @@ from rag_engine import initialize_rag
 
 load_dotenv()
 
-# === CUSTOMIZABLE SETTINGS ===
 SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyACM0')
 BAUD_RATE = 921600
 STT_MODEL = "whisper-large-v3"
@@ -32,14 +30,21 @@ Odpovídej stručně a jasně česky.
 Pokud ti je poskytnut kontext z dokumentů, použij ho k přesné odpovědi. 
 Pokud neznáš odpověď z kontextu, odpověz podle svých znalostí, ale upozorni na to."""
 SAMPLE_RATE = 16000
-# ========================================================
 
-# Initialize RAG
+# === AUDIO EQUALIZER SETTINGS ===
+# You can change these values to tune the sound quality.
+EQ_BASS_GAIN = 4.0      # Boost bass (+dB)
+EQ_MID_GAIN = -2.0      # Cut mids slightly to reduce "tinny" sound (-dB)
+EQ_TREBLE_GAIN = 2.0    # Boost treble for clarity (+dB)
+
+# FFmpeg audio filter chain with Equalizer
+FFMPEG_AF = f'loudnorm=I=-16:TP=-1.5:LRA=11,bass=g={EQ_BASS_GAIN},equalizer=f=1000:width_type=h:width=200:g={EQ_MID_GAIN},treble=g={EQ_TREBLE_GAIN}'
+# ================================
+
 rag_retriever = initialize_rag()
 
-# UI Setup
 console = Console()
-live_ui = None  # Global reference for real-time updates
+live_ui = None
 
 class UIState:
     def __init__(self):
@@ -67,11 +72,8 @@ def get_status_renderable():
     
     table = Table.grid(expand=True)
     table.add_column()
-    
-    # State & Connection
     table.add_row(Panel(Text(ui_state.state, justify="center", style=color), title="System Status", border_style=color))
     
-    # Live Report Panel
     report_table = Table.grid(expand=True)
     report_table.add_column(style="dim", width=12)
     report_table.add_column()
@@ -83,7 +85,6 @@ def get_status_renderable():
         report_table.add_row("Sources:", f"[dim italic yellow]{source_text}[/]")
 
     table.add_row(Panel(report_table, title="Current Operation", border_style="yellow"))
-
     table.add_row(f"[bold cyan]Port:[/][white] {SERIAL_PORT} [dim]({BAUD_RATE})[/]  •  [bold cyan]Last Sync:[/] {ui_state.last_sync}")
         
     return table
@@ -96,7 +97,6 @@ def update_ui():
 def print_message(source, text, style="white"):
     now = datetime.now().strftime("%H:%M:%S")
     ui_state.last_sync = now
-    
     title = f"[{style}]{source}[/] - [dim]{now}[/]"
     console.print(Panel(text, title=title, border_style=style, expand=False))
     update_ui()
@@ -107,15 +107,13 @@ def print_error(error_msg):
     console.print(Panel(error_msg, title=f"[bold red]ERROR[/] - [dim]{now}[/]", border_style="red", expand=False))
     update_ui()
 
-# Clients
-groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
-nvidia_client = OpenAI(
+groq_client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
+nvidia_client = AsyncOpenAI(
     base_url="https://integrate.api.nvidia.com/v1",
     api_key=os.getenv("NVIDIA_API_KEY")
 )
 
 def is_cancelled(ser):
-    """Checks if a CANCEL command is waiting in the serial buffer."""
     if ser.in_waiting > 0:
         line = ser.readline().decode('utf-8', errors='ignore').strip()
         if line == "CMD:CANCEL":
@@ -125,7 +123,7 @@ def is_cancelled(ser):
             return True
     return False
 
-def process_audio_stt(raw_pcm_data):
+async def process_audio_stt(raw_pcm_data):
     ui_state.state = "THINKING (STT)"
     ui_state.stt_text = "Transcribing..."
     ui_state.llm_response = "..."
@@ -142,50 +140,61 @@ def process_audio_stt(raw_pcm_data):
     wav_io.name = "audio.wav"
 
     try:
-        transcription = groq_client.audio.transcriptions.create(
-            file=(wav_io.name, wav_io.read()),
-            model=STT_MODEL,
-            language="cs"
+        transcription = await asyncio.wait_for(
+            groq_client.audio.transcriptions.create(
+                file=(wav_io.name, wav_io.read()),
+                model=STT_MODEL,
+                language="cs"
+            ),
+            timeout=60.0
         )
         ui_state.stt_text = transcription.text
         print_message("USER", transcription.text, style="bold blue")
         update_ui()
         return transcription.text
+    except asyncio.TimeoutError:
+        ui_state.state = "ERROR"
+        print_error("STT Error: API Timeout (Took more than 60s)")
+        return None
     except Exception as e:
         ui_state.state = "ERROR"
         print_error(f"STT Error: {str(e)}")
         return None
 
-async def get_llm_responses(text):
-    """Streams tokens and yields sentences. One-by-one flow."""
+async def get_llm_responses(text, ser):
     ui_state.state = "THINKING (LLM)"
     ui_state.llm_response = ""
     ui_state.sources = []
     update_ui()
     
-    context_docs = rag_retriever.invoke(text)
+    context_docs = await rag_retriever.ainvoke(text)
     ui_state.sources = [doc.metadata.get('source') for doc in context_docs if doc.metadata.get('source')]
     context_text = "\n\n".join([doc.page_content for doc in context_docs])
     update_ui()
     
     prompt = f"Kontext z dokumentů školy:\n{context_text}\n\nOtázka uživatele: {text}"
-    
     sentence_buffer = ""
     full_response = ""
     
     try:
-        response = nvidia_client.chat.completions.create(
-            model=LLM_MODEL,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.7,
-            max_tokens=250,
-            stream=True
+        response = await asyncio.wait_for(
+            nvidia_client.chat.completions.create(
+                model=LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.7,
+                max_tokens=250,
+                stream=True
+            ),
+            timeout=60.0
         )
 
-        for chunk in response:
+        async for chunk in response:
+            if is_cancelled(ser):
+                raise asyncio.CancelledError()
+                
             if chunk.choices[0].delta.content:
                 token = chunk.choices[0].delta.content
                 sentence_buffer += token
@@ -193,7 +202,6 @@ async def get_llm_responses(text):
                 ui_state.llm_response = full_response
                 update_ui()
                 
-                # Check for sentence enders
                 if any(punct in token for punct in [".", "!", "?", "\n"]):
                     sentence = sentence_buffer.strip()
                     if sentence:
@@ -204,13 +212,18 @@ async def get_llm_responses(text):
             yield sentence_buffer.strip()
             
         print_message("AI", full_response, style="bold green")
+    except asyncio.TimeoutError:
+        ui_state.state = "ERROR"
+        print_error("LLM Error: API Timeout (Took more than 60s)")
+        yield "Omlouvám se, ale spojení se serverem vypršelo."
+    except asyncio.CancelledError:
+        pass
     except Exception as e:
         ui_state.state = "ERROR"
         print_error(f"LLM Error: {str(e)}")
         yield "Omlouvám se, došlo k chybě."
 
 async def stream_tts_to_m5(ser, text):
-    """Generates audio for a single sentence and uploads it to M5."""
     ui_state.state = "SPEAKING (TTS)"
     update_ui()
     
@@ -229,7 +242,7 @@ async def stream_tts_to_m5(ser, text):
 
         process = await asyncio.create_subprocess_exec(
             'ffmpeg', '-y', '-i', 'pipe:0',
-            '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11',
+            '-af', FFMPEG_AF,
             '-f', 's16le', '-acodec', 'pcm_s16le',
             '-ar', str(SAMPLE_RATE), '-ac', '1', 'pipe:1',
             stdin=asyncio.subprocess.PIPE,
@@ -246,7 +259,6 @@ async def stream_tts_to_m5(ser, text):
         ui_state.state = "SPEAKING (UPLOAD)"
         update_ui()
 
-        # Send to M5
         total_size = len(stdout)
         ser.write(f"CMD:PLAY:{total_size}\n".encode('utf-8'))
         ser.write(stdout)
@@ -255,9 +267,8 @@ async def stream_tts_to_m5(ser, text):
         ui_state.state = "SPEAKING"
         update_ui()
 
-        # Wait for ACK to ensure M5Stack queue has space for the next sentence
         start_wait = time.time()
-        while time.time() - start_wait < 30: # 30s max timeout for long sentences
+        while time.time() - start_wait < 30:
             if ser.in_waiting > 0:
                 line = ser.readline().decode('utf-8', errors='ignore').strip()
                 if line == "ACK":
@@ -306,18 +317,15 @@ async def main_loop():
                         ui_state.stt_text = "..."
                         ui_state.llm_response = "..."
                         update_ui()
-                    
                     elif line == "CMD:CANCEL":
                         ui_state.state = "IDLE"
                         ui_state.stt_text = "CANCELLED"
                         ui_state.llm_response = "..."
                         update_ui()
                         print_message("SYSTEM", "Conversation cancelled by user.", style="bold yellow")
-                    
                     elif line.startswith("AUDIO:"):
                         try:
                             bytes_to_read = int(line.split(":")[1])
-                            
                             raw_audio = b''
                             last_chunk_time = time.time()
                             while len(raw_audio) < bytes_to_read:
@@ -334,15 +342,13 @@ async def main_loop():
                             if len(raw_audio) < bytes_to_read:
                                 continue
 
-                            # Step 1: Transcription
-                            text = process_audio_stt(raw_audio)
+                            text = await process_audio_stt(raw_audio)
                             if not text or is_cancelled(ser): 
                                 ui_state.state = "IDLE"
                                 update_ui()
                                 continue
                             
-                            # Step 2 & 3: Stable Sequential Sentence Processing
-                            async for sentence in get_llm_responses(text):
+                            async for sentence in get_llm_responses(text, ser):
                                 if is_cancelled(ser): break
                                 success = await stream_tts_to_m5(ser, sentence)
                                 if success is False:

@@ -2,7 +2,7 @@ import os
 from langchain_community.document_loaders import PyPDFLoader, DirectoryLoader, TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_community.vectorstores import Chroma
+from langchain_chroma import Chroma
 
 # Configuration
 DOCUMENTS_PATH = "documents/Educanet"
@@ -54,3 +54,4 @@ if __name__ == "__main__":
     for i, doc in enumerate(results):
         print(f"--- Result {i+1} (Source: {doc.metadata.get('source')}) ---")
         print(doc.page_content[:300] + "...")
+
