@@ -1,6 +1,7 @@
 #include <M5Unified.h>
 #include <driver/adc.h>
 #include <FastLED.h>
+#include <stdint.h>
 
 enum State { IDLE, LISTENING, THINKING, SPEAKING, MENU };
 State current_state = IDLE;
@@ -57,6 +58,10 @@ const uint32_t MAX_SAMPLES = SAMPLE_RATE * RECORD_TIME;
 const uint32_t BUFFER_SIZE = MAX_SAMPLES * sizeof(int16_t);
 
 int16_t* audio_buffer = nullptr;
+uint8_t* receive_buffer = nullptr;
+uint32_t receive_count = 0;
+uint32_t receive_expected = 0;
+const char* receive_error = nullptr;
 volatile uint32_t sample_index = 0;
 volatile bool is_recording = false;
 
@@ -256,18 +261,19 @@ void drawError(const char* msg) {
     M5.Display.drawString(msg, 160, 120);
 }
 
-void speakerPowerOn() {
+bool speakerPowerOn() {
     for(int i = 0; i <= 128; i++) {
         dacWrite(25, i);
         delay(2);
     }
-    M5.Speaker.begin();
+    if (!M5.Speaker.begin()) return false;
     M5.Speaker.setVolume(0);
     for(int v = 0; v <= global_volume; v += 15) {
         M5.Speaker.setVolume(v);
         delay(2);
     }
     M5.Speaker.setVolume(global_volume);
+    return true;
 }
 
 void speakerPowerOff() {
@@ -305,7 +311,9 @@ void setup() {
         while(1) delay(100);
     }
     audio_buffer = (int16_t*)heap_caps_malloc(BUFFER_SIZE, MALLOC_CAP_SPIRAM);
-    if (audio_buffer == nullptr) {
+    // Receive into separate storage so playback cannot delay serial consumption.
+    receive_buffer = (uint8_t*)heap_caps_malloc(BUFFER_SIZE, MALLOC_CAP_SPIRAM);
+    if (audio_buffer == nullptr || receive_buffer == nullptr) {
         drawError("MEM ERROR!");
         while(1) delay(100);
     }
@@ -313,9 +321,10 @@ void setup() {
     adc1_config_width(ADC_WIDTH_BIT_12);
     adc1_config_channel_atten(ADC1_CHANNEL_6, ADC_ATTEN_DB_12);
     
-    timer = timerBegin(0, 80, true);
+    // 80 MHz / 5 gives a 16 MHz timer: exactly 1000 ticks per sample.
+    timer = timerBegin(0, 5, true);
     timerAttachInterrupt(timer, &onTimer, true);
-    timerAlarmWrite(timer, 1000000 / SAMPLE_RATE, true);
+    timerAlarmWrite(timer, 16000000 / SAMPLE_RATE, true);
     timerAlarmEnable(timer);
 
     canvas.createSprite(320, 240);
@@ -330,15 +339,128 @@ void handleCancellation() {
     timerAlarmEnable(timer);
     
     M5.Speaker.stop();
-    speakerPowerOn();
-    M5.Speaker.tone(600, 150);
-    delay(150);
-    speakerPowerOff();
+    if (!dnd_mode) {
+        speakerPowerOn();
+        M5.Speaker.tone(600, 150);
+        delay(150);
+        speakerPowerOff();
+    }
     
     Serial.println("CMD:CANCEL");
     
     current_state = IDLE;
+    sample_index = 0;
+    Serial.setTimeout(1000);
     drawUI(IDLE);
+}
+
+void finishConversation();
+
+void handleProtocolError(const char* reason) {
+    finishConversation();
+    Serial.printf("CMD:ERROR:%s\n", reason);
+}
+
+void handleReceiveError() {
+    finishConversation();
+    Serial.printf("CMD:ERROR:%s received=%u expected=%u\n", receive_error, receive_count, receive_expected);
+}
+
+// Headers count bytes, while the speaker and sample_index count int16_t samples.
+bool parseAudioSize(const String& text, uint32_t& size) {
+    if (text.length() == 0) return false;
+    size = 0;
+    for (size_t i = 0; i < text.length(); ++i) {
+        char digit = text[i];
+        if (digit < '0' || digit > '9') return false;
+        uint32_t value = digit - '0';
+        if (size > (UINT32_MAX - value) / 10) return false;
+        size = size * 10 + value;
+    }
+    return size <= BUFFER_SIZE && size % sizeof(int16_t) == 0;
+}
+
+bool receiveAudio(uint8_t* destination, uint32_t size, bool& cancelled) {
+    uint32_t received = 0;
+    receive_count = 0;
+    receive_expected = size;
+    receive_error = nullptr;
+    uint32_t started = millis();
+    uint32_t last_data = started;
+    cancelled = false;
+    while (received < size) {
+        M5.update();
+        // LCD/SK6812 updates can block draining UART. Keep the existing face
+        // during the binary transfer; normal animations resume afterwards.
+        if (M5.BtnC.wasPressed()) cancelled = true;
+        // Finish consuming the binary frame after cancellation to preserve framing.
+        while (Serial.available() > 0 && received < size) {
+            uint8_t discarded[128];
+            uint32_t remaining = size - received;
+            size_t count = Serial.available();
+            if (count > remaining) count = remaining;
+            uint8_t* target = destination != nullptr && !cancelled ? destination + received : discarded;
+            if (target == discarded && count > sizeof(discarded)) count = sizeof(discarded);
+            size_t read = Serial.read(target, count);
+            if (read == 0) break;
+            received += read;
+            receive_count = received;
+            last_data = millis();
+        }
+        // 960 kB takes about 10.4 s at 921600 baud; allow scheduling headroom.
+        if (millis() - last_data >= 1000 || millis() - started >= 16000) {
+            receive_error = millis() - last_data >= 1000 ? "RX_IDLE_TIMEOUT" : "RX_FRAME_TIMEOUT";
+            return false;
+        }
+        delay(1);
+    }
+    return true;
+}
+
+bool waitForSpeaker(size_t occupied_limit = 1) {
+    uint32_t started = millis();
+    while (M5.Speaker.isPlaying(0) >= occupied_limit) {
+        M5.update();
+        updateLEDs();
+        updateDynamicUI();
+        if (M5.BtnC.wasPressed()) {
+            handleCancellation();
+            return false;
+        }
+        if (millis() - started > 32000) {
+            handleProtocolError("PLAYBACK_TIMEOUT");
+            return false;
+        }
+        delay(5);
+    }
+    return true;
+}
+
+void finishConversation() {
+    is_recording = false;
+    M5.Speaker.stop();
+    if (current_state == SPEAKING && !dnd_mode) speakerPowerOff();
+    sample_index = 0;
+    Serial.setTimeout(1000);
+    timerAlarmEnable(timer);
+    current_state = IDLE;
+}
+
+void rejectAudioFrame() {
+    handleProtocolError("INVALID_FRAME");
+    // An invalid header gives no usable length. Discard its payload until quiet.
+    uint32_t started = millis();
+    uint32_t last_data = started;
+    while (millis() - last_data < 1000 && millis() - started < 16000) {
+        while (Serial.available() > 0) {
+            Serial.read();
+            last_data = millis();
+        }
+        M5.update();
+        updateLEDs();
+        updateDynamicUI();
+        delay(1);
+    }
 }
 
 void loop() {
@@ -350,7 +472,7 @@ void loop() {
     static uint32_t btnC_press_start = 0;
     if (M5.BtnC.isPressed()) {
         if (btnC_press_start == 0) btnC_press_start = millis();
-        if (current_state != MENU && (millis() - btnC_press_start > 5000)) {
+        if (current_state == IDLE && (millis() - btnC_press_start > 5000)) {
             current_state = MENU;
             btnC_press_start = 0;
             // Short feedback tone
@@ -404,50 +526,72 @@ void loop() {
         String line = Serial.readStringUntil('\n');
         line.trim();
         
-        if (line.startsWith("CHUNK:")) {
-            // ... (keep chunk logic)
-        }
-
-        if (line.startsWith("CMD:STREAM")) {
+        if (line == "CMD:STREAM") {
             if (current_state != THINKING) return;
 
             timerAlarmDisable(timer);
             current_state = SPEAKING;
             
-            if (!dnd_mode) speakerPowerOn();
-
             uint32_t bytes_received = 0;
-            Serial.setTimeout(5000); 
+            uint32_t last_chunk = millis();
+            bool speaker_started = false;
 
             while (true) {
                 M5.update();
                 updateLEDs();
+                updateDynamicUI();
                 // Check for quick cancel during streaming
                 if (M5.BtnC.wasPressed()) {
                     handleCancellation();
                     return;
                 }
 
+                if (millis() - last_chunk >= 5000) {
+                    handleProtocolError("STREAM_TIMEOUT");
+                    return;
+                }
+
                 if (Serial.available() > 0) {
                     String chunk_line = Serial.readStringUntil('\n');
                     chunk_line.trim();
+                    last_chunk = millis();
 
                     if (chunk_line.startsWith("CHUNK:")) {
-                        int chunk_size = chunk_line.substring(6).toInt();
-                        if (chunk_size == 0 || bytes_received + chunk_size > BUFFER_SIZE) break;
-                        
-                        int read = Serial.readBytes((uint8_t*)audio_buffer + bytes_received, chunk_size);
-                        if (read > 0) {
+                        uint32_t chunk_size = 0;
+                        if (!parseAudioSize(chunk_line.substring(6), chunk_size)
+                            || chunk_size > BUFFER_SIZE - bytes_received) {
+                            rejectAudioFrame();
+                            return;
+                        }
+                        if (chunk_size == 0) break;
+                        bool cancelled = false;
+                        if (!receiveAudio((uint8_t*)audio_buffer + bytes_received, chunk_size, cancelled)) {
+                            if (cancelled) handleCancellation(); else handleReceiveError();
+                            return;
+                        }
+                        if (cancelled) {
+                            handleCancellation();
+                            return;
+                        }
+                        last_chunk = millis();
+                        {
                             if (!dnd_mode) {
-                                while (M5.Speaker.isPlaying(0) >= 2) {
-                                    delay(5);
-                                    M5.update();
-                                    updateLEDs();
+                                if (!waitForSpeaker(2)) return;
+                                if (!speaker_started) {
+                                    if (!speakerPowerOn()) {
+                                        handleProtocolError("SPEAKER_START_FAILED");
+                                        return;
+                                    }
+                                    speaker_started = true;
                                 }
-                                M5.Speaker.playRaw(audio_buffer + (bytes_received / 2), read / 2, SAMPLE_RATE, false, 1, 0, false);
+                                if (!M5.Speaker.playRaw(audio_buffer + (bytes_received / 2), chunk_size / 2, SAMPLE_RATE, false, 1, 0, false)) {
+                                    handleProtocolError("SPEAKER_REJECTED");
+                                    return;
+                                }
                             }
-                            bytes_received += read;
+                            bytes_received += chunk_size;
                             Serial.println("ACK");
+                            last_chunk = millis();
                         }
                     } else if (chunk_line == "CMD:CANCEL") {
                         M5.Speaker.stop(0);
@@ -459,79 +603,66 @@ void loop() {
             }
 
             if (!dnd_mode) {
-                while (M5.Speaker.isPlaying(0)) {
-                    delay(10);
-                    M5.update();
-                    updateLEDs();
-                }
-                speakerPowerOff();
+                if (!waitForSpeaker()) return;
             }
-            
-            Serial.setTimeout(1000); 
-            timerAlarmEnable(timer);
-            current_state = IDLE;
+            finishConversation();
         } else if (line.startsWith("CMD:PLAY:")) {
+            uint32_t bytes_to_receive = 0;
+            if (!parseAudioSize(line.substring(9), bytes_to_receive) || bytes_to_receive == 0) {
+                rejectAudioFrame();
+                return;
+            }
             if (current_state != THINKING && current_state != SPEAKING) {
-                int bytes_to_skip = line.substring(9).toInt();
-                uint32_t start_skip = millis();
-                while (bytes_to_skip > 0 && millis() - start_skip < 5000) {
-                    if (Serial.available()) {
-                        Serial.read();
-                        bytes_to_skip--;
-                    }
-                    M5.update();
-                    if (M5.BtnA.wasPressed()) break;
-                    delay(1);
-                }
+                bool cancelled = false;
+                receiveAudio(nullptr, bytes_to_receive, cancelled);
                 return;
             }
 
-            if (current_state == THINKING) {
+            bool starting_playback = current_state == THINKING;
+            if (starting_playback) {
                 timerAlarmDisable(timer);
                 current_state = SPEAKING;
-                if (!dnd_mode) speakerPowerOn();
                 sample_index = 0;
             }
-            
-            int bytes_to_receive = line.substring(9).toInt();
-            if (sample_index * sizeof(int16_t) + bytes_to_receive > BUFFER_SIZE) sample_index = 0;
 
-            int received = Serial.readBytes((uint8_t*)(audio_buffer) + (sample_index * sizeof(int16_t)), bytes_to_receive);
-            
-            if (received > 0) {
-                if (!dnd_mode) {
-                    while (M5.Speaker.isPlaying(0) >= 2) {
-                        delay(5);
-                        M5.update();
-                        updateLEDs();
-                        if (M5.BtnC.wasPressed()) {
-                            handleCancellation();
-                            return;
-                        }
-                    }
-                    M5.Speaker.playRaw(audio_buffer + sample_index, received / 2, SAMPLE_RATE, false, 1, 0, false);
-                }
-                sample_index += (received / 2);
-                Serial.println("ACK");
+            bool cancelled = false;
+            if (!receiveAudio(receive_buffer, bytes_to_receive, cancelled)) {
+                if (cancelled) handleCancellation(); else handleReceiveError();
+                return;
             }
-        } else if (line == "CMD:DONE") {
-            if (current_state == SPEAKING) {
-                if (!dnd_mode) {
-                    while (M5.Speaker.isPlaying(0)) {
-                        delay(10);
-                        M5.update();
-                        updateLEDs();
-                        if (M5.BtnC.wasPressed()) {
-                            handleCancellation();
-                            return;
-                        }
-                    }
-                    speakerPowerOff();
-                }
-                timerAlarmEnable(timer);
-                current_state = IDLE;
+            if (cancelled) {
+                handleCancellation();
+                return;
+            }
+
+            if (bytes_to_receive > BUFFER_SIZE - sample_index * sizeof(int16_t)) {
+                // Speaker retains pointers into this buffer. Do not overwrite it
+                // on wrap until every queued playback has released the old data.
+                if (!waitForSpeaker()) return;
                 sample_index = 0;
             }
+
+            memcpy((uint8_t*)audio_buffer + sample_index * sizeof(int16_t), receive_buffer, bytes_to_receive);
+            if (!dnd_mode) {
+                if (!waitForSpeaker(2)) return;
+                if (starting_playback && !speakerPowerOn()) {
+                    handleProtocolError("SPEAKER_START_FAILED");
+                    return;
+                }
+                if (!M5.Speaker.playRaw(audio_buffer + sample_index, bytes_to_receive / 2, SAMPLE_RATE, false, 1, 0, false)) {
+                    handleProtocolError("SPEAKER_REJECTED");
+                    return;
+                }
+            }
+            sample_index += bytes_to_receive / sizeof(int16_t);
+            Serial.println("ACK");
+        } else if (line == "CMD:DONE") {
+            if (current_state == THINKING || current_state == SPEAKING) {
+                if (!dnd_mode && !waitForSpeaker()) return;
+                finishConversation();
+            }
+        } else if (line == "CMD:CANCEL") {
+            finishConversation();
         }
     }
 
@@ -540,18 +671,16 @@ void loop() {
         if (!M5.Speaker.isPlaying(0)) {
             if (speaking_idle_time == 0) {
                 speaking_idle_time = millis();
-            } else if (millis() - speaking_idle_time > 10000) {
-                speakerPowerOff();
-
-                timerAlarmEnable(timer);
-                current_state = IDLE;
-                drawUI(IDLE);
-                sample_index = 0;
+            } else if (millis() - speaking_idle_time > 120000) {
+                // Allow a slow LLM/TTS sentence; DONE normally ends the session.
+                handleProtocolError("RESPONSE_TIMEOUT");
                 speaking_idle_time = 0;
             }
         } else {
             speaking_idle_time = 0;
         }
+    } else {
+        speaking_idle_time = 0;
     }
 
     if (M5.BtnA.wasPressed() && current_state == IDLE) {
@@ -580,7 +709,7 @@ void loop() {
             
             int32_t max_amplitude = 0;
             for (uint32_t i = check_start; i < current_idx; i++) {
-                int16_t abs_val = abs(audio_buffer[i]);
+                int32_t abs_val = abs((int32_t)audio_buffer[i]);
                 if (abs_val > max_amplitude) max_amplitude = abs_val;
             }
             

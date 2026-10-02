@@ -2,10 +2,11 @@ import serial
 import wave
 import io
 import os
-
-# Disable Hugging Face online checks to speed up startup
-os.environ['TRANSFORMERS_OFFLINE'] = '1'
-os.environ['HF_HUB_OFFLINE'] = '1'
+import errno
+import hashlib
+import tempfile
+from pathlib import Path
+from contextlib import contextmanager, suppress
 
 import asyncio
 import edge_tts
@@ -22,14 +23,10 @@ from rich.table import Table
 from rich.text import Text
 from datetime import datetime
 
-from rag_engine import initialize_rag
-
-load_dotenv()
-
-SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyACM0')
+SERIAL_PORT = '/dev/ttyACM0'
 BAUD_RATE = 921600
 STT_MODEL = "whisper-large-v3"
-LLM_MODEL_REMOTE = "meta/llama-3.3-70b-instruct"
+LLM_MODEL_REMOTE = "nvidia/nemotron-3.5-lightning-30b-a3b"
 LLM_MODEL_LOCAL = "qwen3:8b" # Upgraded to 8B for better Czech grammar
 VOICE = "cs-CZ-AntoninNeural"
 SYSTEM_PROMPT = """Jsi přátelský hlasový asistent v M5Stacku pro školu EDUCAnet Brno. 
@@ -37,11 +34,27 @@ Odpovídej stručně a jasně česky.
 Pokud ti je poskytnut kontext z dokumentů, použij ho k přesné odpovědi. 
 Pokud neznáš odpověď z kontextu, odpověz podle svých znalostí, ale upozorni na to."""
 SAMPLE_RATE = 16000
+MAX_AUDIO_BYTES = SAMPLE_RATE * 30 * 2
+API_TIMEOUT = 60.0
+SERIAL_TIMEOUT = 5.0
+ACK_TIMEOUT = 65.0
+# A full 30-second PCM frame takes over ten seconds at this baud rate.
+WRITE_TIMEOUT = MAX_AUDIO_BYTES * 10 / BAUD_RATE + SERIAL_TIMEOUT
+serial_line_buffer = bytearray()
+
+
+class DeviceError(RuntimeError):
+    """An explicit firmware failure, distinct from a user button cancellation."""
+
+
+def check_device_error(line):
+    if line is not None and line.startswith('CMD:ERROR:'):
+        reason = line.partition('CMD:ERROR:')[2] or 'unspecified device failure'
+        raise DeviceError(f'Device error: {reason}')
 
 # === LLM STRATEGY ===
-# True = Try local Ollama first, fallback to NVIDIA if it fails or is slow
-# False = Always use NVIDIA
-USE_LOCAL_LLM = True
+# Cloud NVIDIA is the default; LLM_MODE=local optionally enables Ollama first.
+USE_LOCAL_LLM = False
 # =====================
 
 # === AUDIO EQUALIZER SETTINGS ===
@@ -54,7 +67,94 @@ EQ_TREBLE_GAIN = 2.0    # Boost treble for clarity (+dB)
 FFMPEG_AF = f'loudnorm=I=-16:TP=-1.5:LRA=11,bass=g={EQ_BASS_GAIN},equalizer=f=1000:width_type=h:width=200:g={EQ_MID_GAIN},treble=g={EQ_TREBLE_GAIN}'
 # ================================
 
-rag_retriever = initialize_rag()
+rag_retriever = None
+groq_client = None
+nvidia_client = None
+ollama_client = None
+
+
+def configured_key(name):
+    value = os.getenv(name, '').strip()
+    if not value or value.lower().startswith(('your_', 'vas_', 'replace_', '<')):
+        return None
+    return value
+
+
+def configure():
+    """Load gateway-local settings without constructing clients or opening hardware."""
+    global SERIAL_PORT, USE_LOCAL_LLM, LLM_MODEL_LOCAL, LLM_MODEL_REMOTE
+    load_dotenv(Path(__file__).resolve().parent / '.env')
+    mode = os.getenv('LLM_MODE', 'cloud').strip().lower()
+    if mode not in {'local', 'cloud'}:
+        raise ValueError('LLM_MODE must be local or cloud.')
+    USE_LOCAL_LLM = mode == 'local'
+    SERIAL_PORT = os.getenv('SERIAL_PORT', '/dev/ttyACM0').strip()
+    if not SERIAL_PORT:
+        raise ValueError('SERIAL_PORT must not be empty.')
+    if not configured_key('GROQ_API_KEY'):
+        raise ValueError('GROQ_API_KEY is required for speech transcription.')
+    if not USE_LOCAL_LLM and not configured_key('NVIDIA_API_KEY'):
+        raise ValueError('NVIDIA_API_KEY is required when LLM_MODE=cloud.')
+    LLM_MODEL_LOCAL = os.getenv('LLM_LOCAL_MODEL', 'qwen3:8b')
+    LLM_MODEL_REMOTE = os.getenv('LLM_CLOUD_MODEL', 'nvidia/nemotron-3.5-lightning-30b-a3b')
+
+
+@contextmanager
+def serial_port_lock(port):
+    """Hold a per-user POSIX process lock before loading models or creating clients."""
+    if os.name != 'posix':
+        yield
+        return
+    import fcntl
+    canonical_port = os.path.realpath(port)
+    key = hashlib.sha256(os.fsencode(canonical_port)).hexdigest()
+    lock_path = Path(tempfile.gettempdir()) / f'm5stack-voice-gateway-{os.getuid()}-{key}.lock'
+    # Keep the file after releasing: deleting it could let contenders lock different inodes.
+    with lock_path.open('a+b') as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                raise RuntimeError(
+                    f'Serial port {port} is already used by another gateway. '
+                    'Stop that gateway before starting a second instance.') from exc
+            raise
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def exclusive_port_conflict(exc):
+    return (getattr(exc, 'errno', None) in (errno.EAGAIN, errno.EACCES)
+            and 'exclusively lock port' in str(exc))
+
+
+def open_serial_port():
+    options = {'timeout': 0, 'write_timeout': WRITE_TIMEOUT}
+    if os.name == 'posix':
+        options['exclusive'] = True
+    return serial.Serial(SERIAL_PORT, BAUD_RATE, **options)
+
+
+def initialize_services(load_config=True):
+    """Explicit startup; importing this module performs no RAG/API initialization."""
+    global rag_retriever, groq_client, nvidia_client, ollama_client
+    if load_config:
+        configure()
+    groq_client = AsyncGroq(api_key=configured_key('GROQ_API_KEY'))
+    if configured_key('NVIDIA_API_KEY'):
+        nvidia_client = AsyncOpenAI(
+            base_url='https://integrate.api.nvidia.com/v1',
+            api_key=configured_key('NVIDIA_API_KEY'),
+        )
+    if USE_LOCAL_LLM:
+        ollama_client = OllamaClient(host=os.getenv('OLLAMA_HOST', 'http://localhost:11434'))
+    if __package__:
+        from .rag_engine import initialize_rag
+    else:
+        from rag_engine import initialize_rag
+    rag_retriever = initialize_rag()
 
 console = Console()
 live_ui = None
@@ -122,24 +222,84 @@ def print_error(error_msg):
     console.print(Panel(error_msg, title=f"[bold red]ERROR[/] - [dim]{now}[/]", border_style="red", expand=False))
     update_ui()
 
-groq_client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
-nvidia_client = AsyncOpenAI(
-    base_url="https://integrate.api.nvidia.com/v1",
-    api_key=os.getenv("NVIDIA_API_KEY")
-)
-ollama_client = OllamaClient()
+def read_protocol_line(ser):
+    """Consume only a complete control line; preserve fragmented serial input."""
+    while ser.in_waiting:
+        byte = ser.read(1)
+        if not byte:
+            return None
+        if byte == b'\n':
+            line = serial_line_buffer.decode('utf-8', errors='replace').strip()
+            serial_line_buffer.clear()
+            return line
+        serial_line_buffer.extend(byte)
+        if len(serial_line_buffer) > 128:
+            serial_line_buffer.clear()
+            raise ValueError('Serial control line exceeds 128 bytes.')
+    return None
+
 
 def is_cancelled(ser):
-    if ser.in_waiting > 0:
-        line = ser.readline().decode('utf-8', errors='ignore').strip()
-        if line == "CMD:CANCEL":
-            ui_state.state = "IDLE"
-            ui_state.stt_text = "CANCELLED"
-            update_ui()
-            return True
+    line = read_protocol_line(ser) if ser is not None else None
+    check_device_error(line)
+    if line == 'CMD:CANCEL':
+        ui_state.state = 'IDLE'
+        ui_state.stt_text = 'CANCELLED'
+        update_ui()
+        return True
     return False
 
-async def process_audio_stt(raw_pcm_data):
+
+async def cancellable(awaitable, ser=None, timeout=None):
+    """Bound each remote operation and keep cancellation responsive while waiting."""
+    task = asyncio.ensure_future(awaitable)
+    deadline = time.monotonic() + (API_TIMEOUT if timeout is None else timeout)
+    try:
+        while not task.done():
+            if is_cancelled(ser):
+                raise asyncio.CancelledError()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError()
+            await asyncio.wait({task}, timeout=min(0.05, remaining))
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+def write_all(ser, data):
+    offset = 0
+    while offset < len(data):
+        written = ser.write(data[offset:])
+        if not written:
+            raise serial.SerialTimeoutException('Serial write made no progress.')
+        offset += written
+
+
+async def read_audio(ser, size):
+    if size <= 0 or size > MAX_AUDIO_BYTES or size % 2:
+        raise serial.SerialException(f'Invalid AUDIO length: {size}; expected even size 2..{MAX_AUDIO_BYTES}.')
+    data = bytearray()
+    deadline = time.monotonic() + SERIAL_TIMEOUT
+    while len(data) < size:
+        chunk = ser.read(min(size - len(data), 4096))
+        if chunk:
+            data.extend(chunk)
+            deadline = time.monotonic() + SERIAL_TIMEOUT
+        elif time.monotonic() >= deadline:
+            raise serial.SerialTimeoutException(
+                f'Incomplete AUDIO frame on {SERIAL_PORT}: received {len(data)}/{size} bytes; '
+                f'no data for {SERIAL_TIMEOUT:g}s. Check USB and stop other serial readers; '
+                'reconnect to restore framing.')
+        else:
+            await asyncio.sleep(0.01)
+    return bytes(data)
+
+
+async def process_audio_stt(raw_pcm_data, ser=None):
     ui_state.state = "THINKING (STT)"
     ui_state.stt_text = "Transcribing..."
     ui_state.llm_response = "..."
@@ -156,13 +316,13 @@ async def process_audio_stt(raw_pcm_data):
     wav_io.name = "audio.wav"
 
     try:
-        transcription = await asyncio.wait_for(
+        transcription = await cancellable(
             groq_client.audio.transcriptions.create(
                 file=(wav_io.name, wav_io.read()),
                 model=STT_MODEL,
                 language="cs"
             ),
-            timeout=60.0
+            ser, timeout=API_TIMEOUT
         )
         ui_state.stt_text = transcription.text
         print_message("USER", transcription.text, style="bold blue")
@@ -172,6 +332,8 @@ async def process_audio_stt(raw_pcm_data):
         ui_state.state = "ERROR"
         print_error("STT Error: API Timeout (Took more than 60s)")
         return None
+    except (serial.SerialException, DeviceError):
+        raise
     except Exception as e:
         ui_state.state = "ERROR"
         print_error(f"STT Error: {str(e)}")
@@ -183,108 +345,75 @@ async def get_llm_responses(text, ser):
     ui_state.llm_source = "SEARCHING..."
     ui_state.sources = []
     update_ui()
-    
-    context_docs = await rag_retriever.ainvoke(text)
-    if ui_state.state == "IDLE": return # Check if cancelled during RAG search
-    
-    ui_state.sources = [doc.metadata.get('source') for doc in context_docs if doc.metadata.get('source')]
-    context_text = "\n\n".join([doc.page_content for doc in context_docs])
-    update_ui()
-    
-    prompt = f"Kontext z dokumentů školy:\n{context_text}\n\nOtázka uživatele: {text}"
-    sentence_buffer = ""
-    full_response = ""
-    
-    # Dual LLM Logic
-    using_fallback = False
-    
-    if USE_LOCAL_LLM:
+    context_docs = await cancellable(rag_retriever.ainvoke(text), ser)
+    ui_state.sources = [doc.metadata['source'] for doc in context_docs if doc.metadata.get('source')]
+    context_text = "\n\n".join(doc.page_content for doc in context_docs)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": f"Kontext z dokumentů školy:\n{context_text}\n\nOtázka uživatele: {text}"},
+    ]
+    providers = ['local', 'cloud'] if USE_LOCAL_LLM else ['cloud']
+    for provider in providers:
+        response = None
+        emitted = False
+        sentence_buffer = ""
+        full_response = ""
         try:
-            ui_state.llm_source = f"LOCAL ({LLM_MODEL_LOCAL})"
+            if provider == 'local':
+                ui_state.llm_source = f"LOCAL ({LLM_MODEL_LOCAL})"
+                update_ui()
+                response = await cancellable(ollama_client.chat(
+                    model=LLM_MODEL_LOCAL, messages=messages, stream=True), ser)
+            else:
+                if nvidia_client is None:
+                    raise RuntimeError('Cloud fallback unavailable: configure NVIDIA_API_KEY or start local Ollama.')
+                ui_state.llm_source = f"REMOTE ({LLM_MODEL_REMOTE})"
+                update_ui()
+                model_options = {}
+                if LLM_MODEL_REMOTE == 'nvidia/nemotron-3.5-lightning-30b-a3b':
+                    model_options['extra_body'] = {'chat_template_kwargs': {'enable_thinking': False}}
+                response = await cancellable(nvidia_client.chat.completions.create(
+                    model=LLM_MODEL_REMOTE, messages=messages,
+                    temperature=0.7, max_tokens=250, stream=True, **model_options), ser)
             update_ui()
-            
-            response = await asyncio.wait_for(
-                ollama_client.chat(
-                    model=LLM_MODEL_LOCAL,
-                    messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt}
-                    ],
-                    stream=True
-                ),
-                timeout=60.0 # Increased timeout for local model
-            )
+            iterator = response.__aiter__()
+            while True:
+                try:
+                    chunk = await cancellable(anext(iterator), ser)
+                except StopAsyncIteration:
+                    break
+                token = (chunk['message']['content'] if provider == 'local'
+                         else (chunk.choices[0].delta.content if chunk.choices else None))
+                if not token:
+                    continue
+                sentence_buffer += token
+                full_response += token
+                ui_state.llm_response = full_response
+                update_ui()
+                if any(punct in token for punct in ['.', '!', '?', '\n']):
+                    sentence = sentence_buffer.strip()
+                    if sentence:
+                        emitted = True
+                        yield sentence
+                    sentence_buffer = ""
+            if sentence_buffer.strip():
+                emitted = True
+                yield sentence_buffer.strip()
+            print_message(f"AI ({provider.upper()})", full_response, style="bold green")
+            return
+        except DeviceError:
+            raise
+        except Exception:
+            # Restarting after spoken output would repeat or contradict the answer.
+            if provider != 'local' or emitted:
+                raise
+            console.print('[dim yellow]Local LLM unavailable; trying cloud fallback.[/]')
+        finally:
+            if response is not None:
+                close = getattr(response, 'aclose', None) or getattr(response, 'close', None)
+                if close is not None:
+                    await close()
 
-            async for chunk in response:
-                if is_cancelled(ser) or ui_state.state == "IDLE": raise asyncio.CancelledError()
-                token = chunk['message']['content']
-                if token:
-                    sentence_buffer += token
-                    full_response += token
-                    ui_state.llm_response = full_response
-                    update_ui()
-                    
-                    if any(punct in token for punct in [".", "!", "?", "\n"]):
-                        sentence = sentence_buffer.strip()
-                        if sentence:
-                            yield sentence
-                            sentence_buffer = ""
-            
-            if sentence_buffer.strip(): yield sentence_buffer.strip()
-            print_message("AI (LOCAL)", full_response, style="bold green")
-            return # Local was successful
-            
-        except (Exception, asyncio.TimeoutError) as e:
-            console.print(f"[dim yellow]Local LLM failed or timed out, falling back to Remote... ({e})[/]")
-            using_fallback = True
-
-    # Remote Fallback (NVIDIA)
-    if not USE_LOCAL_LLM or using_fallback:
-        ui_state.llm_source = f"REMOTE ({LLM_MODEL_REMOTE})"
-        update_ui()
-        
-        try:
-            response = await asyncio.wait_for(
-                nvidia_client.chat.completions.create(
-                    model=LLM_MODEL_REMOTE,
-                    messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt}
-                    ],
-                    temperature=0.7,
-                    max_tokens=250,
-                    stream=True
-                ),
-                timeout=60.0
-            )
-
-            async for chunk in response:
-                if is_cancelled(ser) or ui_state.state == "IDLE": raise asyncio.CancelledError()
-                if chunk.choices[0].delta.content:
-                    token = chunk.choices[0].delta.content
-                    sentence_buffer += token
-                    full_response += token
-                    ui_state.llm_response = full_response
-                    update_ui()
-                    
-                    if any(punct in token for punct in [".", "!", "?", "\n"]):
-                        sentence = sentence_buffer.strip()
-                        if sentence:
-                            yield sentence
-                            sentence_buffer = ""
-            
-            if sentence_buffer.strip(): yield sentence_buffer.strip()
-            print_message("AI (REMOTE)", full_response, style="bold green")
-            
-        except asyncio.TimeoutError:
-            ui_state.state = "ERROR"
-            print_error("LLM Error: API Timeout (Took more than 60s)")
-            yield "Omlouvám se, ale spojení se serverem vypršelo."
-        except asyncio.CancelledError: pass
-        except Exception as e:
-            ui_state.state = "ERROR"
-            print_error(f"LLM Error: {str(e)}")
-            yield "Omlouvám se, došlo k chybě."
 
 async def stream_tts_to_m5(ser, text):
     if ui_state.state == "IDLE": return False # Don't start TTS if cancelled
@@ -294,12 +423,20 @@ async def stream_tts_to_m5(ser, text):
     try:
         communicate = edge_tts.Communicate(text, VOICE)
         audio_data = b""
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_data += chunk["data"]
+        audio_stream = communicate.stream()
+        try:
+            while True:
+                try:
+                    chunk = await cancellable(anext(audio_stream), ser)
+                except StopAsyncIteration:
+                    break
+                if chunk['type'] == 'audio':
+                    audio_data += chunk['data']
+        finally:
+            await audio_stream.aclose()
         
         if not audio_data:
-            return
+            raise RuntimeError('TTS returned no audio.')
 
         ui_state.state = "SPEAKING (CONVERTING)"
         update_ui()
@@ -314,134 +451,189 @@ async def stream_tts_to_m5(ser, text):
             stderr=asyncio.subprocess.PIPE
         )
         
-        stdout, stderr = await process.communicate(input=audio_data)
+        try:
+            stdout, stderr = await cancellable(process.communicate(input=audio_data), ser)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
         
         if process.returncode != 0:
-            print_error(f"FFmpeg Error: {stderr.decode('utf-8', errors='ignore')}")
-            return
+            raise RuntimeError(f"FFmpeg Error: {stderr.decode('utf-8', errors='ignore')}")
             
         ui_state.state = "SPEAKING (UPLOAD)"
         update_ui()
 
         total_size = len(stdout)
-        ser.write(f"CMD:PLAY:{total_size}\n".encode('utf-8'))
-        ser.write(stdout)
+        if total_size <= 0 or total_size > MAX_AUDIO_BYTES or total_size % 2:
+            raise ValueError('TTS audio exceeds the 30-second firmware buffer or has invalid PCM length.')
+        if is_cancelled(ser):
+            raise asyncio.CancelledError()
+        write_all(ser, f"CMD:PLAY:{total_size}\n".encode('utf-8'))
+        write_all(ser, stdout)
         ser.flush()
         
         ui_state.state = "SPEAKING"
         update_ui()
 
-        start_wait = time.time()
-        while time.time() - start_wait < 30:
+        start_wait = time.monotonic()
+        while time.monotonic() - start_wait < ACK_TIMEOUT:
             if ser.in_waiting > 0:
-                line = ser.readline().decode('utf-8', errors='ignore').strip()
+                line = read_protocol_line(ser)
+                check_device_error(line)
                 if line == "ACK":
                     return True
                 elif line == "CMD:CANCEL":
                     ui_state.state = "IDLE"
                     ui_state.stt_text = "CANCELLED"
                     update_ui()
-                    print_message("SYSTEM", "Conversation cancelled by user.", style="bold yellow")
-                    return False
+                    raise asyncio.CancelledError()
             await asyncio.sleep(0.01)
             
         print_error("Timeout waiting for ACK from M5Stack")
         return False
             
+    except (serial.SerialException, DeviceError):
+        raise
     except Exception as e:
         ui_state.state = "ERROR"
         print_error(f"TTS Error: {str(e)}")
         return False
 
+async def handle_audio(ser, size):
+    """Finish every conversation, including early failures and user cancellation."""
+    frame_intact = True
+    try:
+        raw_audio = await read_audio(ser, size)
+        text = await process_audio_stt(raw_audio, ser)
+        if not text:
+            return
+        sentences = get_llm_responses(text, ser)
+        try:
+            async for sentence in sentences:
+                if is_cancelled(ser):
+                    raise asyncio.CancelledError()
+                if not await stream_tts_to_m5(ser, sentence):
+                    break
+        finally:
+            await sentences.aclose()
+    except asyncio.CancelledError:
+        if ui_state.stt_text != 'CANCELLED':
+            raise
+        print_message('SYSTEM', 'Conversation cancelled by user.', style='bold yellow')
+    except serial.SerialException:
+        frame_intact = False
+        raise
+    except Exception as exc:
+        ui_state.state = 'ERROR'
+        print_error(f'Processing Error: {exc}')
+    finally:
+        try:
+            if frame_intact:
+                write_all(ser, b'CMD:DONE\n')
+                ser.flush()
+        finally:
+            ui_state.state = 'IDLE'
+            update_ui()
+
+
 async def main_loop():
     global live_ui
-    
-    console.print(Panel(Text("M5STACK AI VOICE ASSISTANT GATEWAY v2.0", justify="center", style="bold yellow"), border_style="yellow"))
-    console.print(Text("Starting...", style="dim"))
-    
-    with Live(get_status_renderable(), console=console, auto_refresh=False) as live:
-        live_ui = live
-        try:
-            ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=2)
-            ser.reset_input_buffer()
-            ser.reset_output_buffer()
-            update_ui()
-        except Exception as e:
-            ui_state.state = "ERROR"
-            print_error(f"Could not open port: {e}")
-            return
-
-        while True:
+    console.print(Panel(Text('M5STACK AI VOICE ASSISTANT GATEWAY v2.0',
+                            justify='center', style='bold yellow'), border_style='yellow'))
+    ser = None
+    try:
+        with Live(get_status_renderable(), console=console, auto_refresh=False) as live:
+            live_ui = live
             try:
-                if ser.in_waiting > 0:
-                    line = ser.readline().decode('utf-8', errors='ignore').strip()
-                    
-                    if line == "CMD:RECORD":
-                        ui_state.state = "LISTENING"
-                        ui_state.stt_text = "..."
-                        ui_state.llm_response = "..."
-                        update_ui()
-                    elif line == "CMD:CANCEL":
-                        ui_state.state = "IDLE"
-                        ui_state.stt_text = "CANCELLED"
-                        ui_state.llm_response = "..."
-                        update_ui()
-                        print_message("SYSTEM", "Conversation cancelled by user.", style="bold yellow")
-                    elif line.startswith("AUDIO:"):
-                        try:
-                            bytes_to_read = int(line.split(":")[1])
-                            raw_audio = b''
-                            last_chunk_time = time.time()
-                            while len(raw_audio) < bytes_to_read:
-                                chunk = ser.read(min(bytes_to_read - len(raw_audio), 4096))
-                                if not chunk:
-                                    if time.time() - last_chunk_time > 5:
-                                        ui_state.state = "ERROR"
-                                        print_error("Audio Read Timeout")
-                                        break
-                                    continue
-                                raw_audio += chunk
-                                last_chunk_time = time.time()
-                            
-                            if len(raw_audio) < bytes_to_read:
-                                continue
-
-                            text = await process_audio_stt(raw_audio)
-                            if not text or is_cancelled(ser): 
-                                ui_state.state = "IDLE"
-                                update_ui()
-                                continue
-                            
-                            async for sentence in get_llm_responses(text, ser):
-                                if is_cancelled(ser): break
-                                success = await stream_tts_to_m5(ser, sentence)
-                                if success is False:
-                                    break
-                            
-                            if not is_cancelled(ser):
-                                ser.write("CMD:DONE\n".encode('utf-8'))
-                                ser.flush()
-                            
-                            if ui_state.state != "IDLE":
-                                ui_state.state = "IDLE"
-                                update_ui()
-
-                        except Exception as e:
-                            ui_state.state = "ERROR"
-                            print_error(f"Processing Error: {e}")
-                
-                await asyncio.sleep(0.01)
-            except serial.SerialException as e:
-                ui_state.state = "ERROR"
-                print_error(f"Connection Lost: {e}")
-                await asyncio.sleep(2)
+                ser = open_serial_port()
+                serial_line_buffer.clear()
+                ser.reset_input_buffer()
+                ser.reset_output_buffer()
+                write_all(ser, b'CMD:DONE\n')
+                ser.flush()
+            except serial.SerialException as exc:
+                if exclusive_port_conflict(exc):
+                    raise RuntimeError(f'Serial port {SERIAL_PORT} is already exclusively used by another process.') from exc
+                print_error(f'Could not open serial port {SERIAL_PORT}: {exc}')
+                return False
+            while True:
                 try:
+                    line = read_protocol_line(ser)
+                    if line == 'CMD:RECORD':
+                        ui_state.state = 'LISTENING'
+                        ui_state.stt_text = '...'
+                        ui_state.llm_response = '...'
+                        update_ui()
+                    elif line == 'CMD:CANCEL':
+                        ui_state.state = 'IDLE'
+                        ui_state.stt_text = 'CANCELLED'
+                        update_ui()
+                    elif line is not None and line.startswith('AUDIO:'):
+                        try:
+                            size = int(line.split(':', 1)[1])
+                        except ValueError as exc:
+                            raise serial.SerialException('Invalid AUDIO header; resetting connection.') from exc
+                        await handle_audio(ser, size)
+                    elif line is not None and line.startswith('CMD:ERROR:'):
+                        try:
+                            check_device_error(line)
+                        except DeviceError as device_exc:
+                            ui_state.state = 'ERROR'
+                            print_error(str(device_exc))
+                    await asyncio.sleep(0.01)
+                except (serial.SerialException, ValueError) as exc:
+                    ui_state.state = 'ERROR'
+                    print_error(f'Serial connection/framing error: {exc}')
                     ser.close()
-                    ser.open()
-                    ui_state.state = "IDLE"
-                    print_message("SYSTEM", "Connection Restored", style="bold green")
-                except:
-                    pass
+                    serial_line_buffer.clear()
+                    while not ser.is_open:
+                        await asyncio.sleep(2)
+                        try:
+                            ser.open()
+                            ser.reset_input_buffer()
+                            ser.reset_output_buffer()
+                            # Recover THINKING after a host-side interruption.
+                            write_all(ser, b'CMD:DONE\n')
+                            ser.flush()
+                            ui_state.state = 'IDLE'
+                            print_message('SYSTEM', 'Connection restored.', style='bold green')
+                        except serial.SerialException as reconnect_exc:
+                            ser.close()
+                            if exclusive_port_conflict(reconnect_exc):
+                                raise RuntimeError(
+                                    f'Serial port {SERIAL_PORT} is now exclusively used by another process; '
+                                    'automatic reconnect stopped.') from reconnect_exc
+    finally:
+        if ser is not None and ser.is_open:
+            ser.close()
+        live_ui = None
 
-if __name__ == "__main__":
-    asyncio.run(main_loop())
+
+async def close_services():
+    for client in (groq_client, nvidia_client, ollama_client):
+        close = getattr(client, 'close', None)
+        if close is not None:
+            await close()
+
+
+def main():
+    async def run():
+        configure()
+        with serial_port_lock(SERIAL_PORT):
+            try:
+                initialize_services(load_config=False)
+                return await main_loop()
+            finally:
+                await close_services()
+    try:
+        return 0 if asyncio.run(run()) is not False else 1
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        print_error(f'Startup failed: {exc}')
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

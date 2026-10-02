@@ -13,3 +13,9 @@ pc_gateway/*.pkl
 src/main.cpp.test
 *.wav
 *.mp3
+/AGENTS.md
+.venv/
+.tools/
+__pycache__/
+pc_gateway/splits_cache_v2.json
+pc_gateway/splits_cache_v2.json*.tmp

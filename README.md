@@ -1,75 +1,79 @@
-# 🎙️ M5 AI Voice Assistant
+# M5Stack Fire Voice Assistant
 
-A sophisticated AI voice assistant project that turns an M5Stack Fire into a smart speaker interface, leveraging a PC-based gateway for powerful AI processing (STT, LLM, TTS) and RAG.
+A USB-connected M5Stack Fire records speech and plays responses. A Python PC gateway
+runs **Groq STT → document retrieval → Ollama/NVIDIA LLM → edge-tts → PCM playback**.
 
----
+**[Český návod: struktura projektu, nastavení a spuštění](README_CZ.md)**
 
-## ✨ Key Features
+## Project map
 
-- **Full Voice Interaction:** Single-button recording with automatic Voice Activity Detection (VAD) to sense when you've finished speaking.
-- **RAG (Retrieval-Augmented Generation):** The assistant has access to a local database of school documents (PDF, Markdown) for EDUCAnet Brno. It provides answers based on real data (study fields, regulations, schedules).
-- **Ultra-Low Latency:** 
-    - **Groq (Whisper)** for near-instant speech-to-text transcription.
-    - **Sentence-level Streaming:** The assistant begins speaking as soon as the first sentence is generated, without waiting for the full LLM response.
-- **Visual Feedback:** 
-    - Modern UI on the M5Stack display (cards, animated scanners, real-time mic level bar).
-    - LED state indication (IDLE, LISTENING, THINKING, SPEAKING) using FastLED.
-- **Robust Communication:** Custom protocol over Serial at 921,600 baud with flow control (ACK).
+| Path | Purpose |
+| --- | --- |
+| `src/main.cpp`, `platformio.ini` | Arduino/ESP32 firmware and PlatformIO build |
+| `pc_gateway/main.py` | Serial bridge, STT, LLM and TTS |
+| `pc_gateway/rag_engine.py` | Multilingual Chroma + BM25 retrieval |
+| `pc_gateway/documents/Educanet/` | School Markdown/PDF documents |
+| `pc_gateway/.env.example` | API keys, serial port and LLM settings template |
+| `setup.sh`, `start.sh`, `pc_gateway/doctor.py` | Environment setup, launch and preflight |
+| `tests/` | Offline regression tests |
 
----
+## Setup and run (Linux/macOS)
 
-## 🛠️ Technical Implementation
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), FFmpeg and
+PlatformIO. Then, from the repository root:
 
-### 1. Firmware (M5Stack Fire)
-- **Sampling:** 16kHz, 16-bit PCM via the analog microphone (Pin 34).
-- **Memory:** Utilizes 4MB of PSRAM for audio buffering, allowing up to 30 seconds of recording.
-- **VAD (Voice Activity Detection):** Implemented on-device for immediate response to silence.
-- **Audio Output:** Integrated speaker with smooth volume fading (fade-in/out) to eliminate popping sounds.
+```bash
+./setup.sh
+# Edit pc_gateway/.env: GROQ_API_KEY, SERIAL_PORT, LLM_MODE.
+./start.sh --check
+./start.sh --check --check-ollama  # optional Ollama server/model check
+./start.sh
+```
 
-### 2. PC Gateway (Python)
-- **STT:** `whisper-large-v3` (via Groq Cloud) – high-speed transcription.
-- **LLM:** `llama-3.3-70b-instruct` (via NVIDIA NIM) – intelligent context-aware responses.
-- **TTS:** `edge-tts` (voice `cs-CZ-AntoninNeural`) – natural sounding voice normalized via FFmpeg.
-- **RAG Engine:** LangChain + ChromaDB with multilingual embeddings for efficient retrieval.
+Setup creates a project-local Python 3.12 interpreter and `pc_gateway/.venv`,
+installs CPU PyTorch and dependencies, and creates `.env` only if absent.
+No changes are made to system Python. Existing environment variables override `.env`.
 
----
+`LLM_MODE=cloud` (default) uses NVIDIA and requires `NVIDIA_API_KEY`; no local
+LLM or Ollama server is needed. `GROQ_API_KEY` is always required for STT.
+The default cloud model is `nvidia/nemotron-3.5-lightning-30b-a3b`, with
+thinking disabled for spoken responses. The small RAG embedding model runs on the PC.
+The optional `LLM_MODE=local` uses Ollama with `qwen3:8b`; prepare the server and
+`ollama pull qwen3:8b`. An optional `NVIDIA_API_KEY` enables cloud fallback.
+Local LLM mode still needs online Groq STT and edge-tts services.
+Keys: [Groq Console](https://console.groq.com/), [NVIDIA Build](https://build.nvidia.com/).
 
-## 📁 Project Structure
-- `/src`: ESP32 firmware (C++/Arduino) using PlatformIO and M5Unified.
-- `/pc_gateway`: Python bridge that handles the AI API calls and audio processing.
-- `/pc_gateway/documents`: Knowledge base for the RAG engine.
+If NVIDIA returns 410, select an available `LLM_CLOUD_MODEL` and restart.
+`pc_gateway/.venv/bin/python -B pc_gateway/cloud_check.py` lists models;
+adding `--model <id>` makes a small live text request to check account availability.
+The former `meta/llama-3.3-70b-instruct` returned an end-of-life error during recovery.
 
----
+Connect the M5Stack and set the actual port (`pio device list`), e.g. `/dev/ttyUSB0`.
+Run one gateway per device and close serial monitors before starting it.
+Stop it with Ctrl+C before uploading firmware or restarting with changed code.
+On POSIX, the gateway locks the canonical port path before loading services and
+opens serial in exclusive mode; a competing gateway exits with a clear error.
+The preflight reports missing settings/devices without opening the port or calling AI APIs.
+The optional Ollama check only reads its model list.
 
-## ⚙️ Installation & Setup
+```bash
+pio run -e m5stack-fire            # build without hardware
+pio run -e m5stack-fire -t upload  # flash connected hardware
+pc_gateway/.venv/bin/python -B -m unittest discover -s tests -v
+pc_gateway/.venv/bin/python -B test_audio.py  # actual FFmpeg conversion, synthetic tone
+python3 -B tests/firmware/test_audio_frames.py  # native C++ regression; needs g++
+```
 
-### 1. ESP32 Firmware (M5Stack)
-1. Open the project in **VS Code** with **PlatformIO** installed.
-2. Connect your M5Stack Fire.
-3. Build and Upload the firmware using PlatformIO.
+On this workstation PlatformIO is at `/home/Fox/.platformio/penv/bin/pio`.
+The gateway can also be launched directly with
+`pc_gateway/.venv/bin/python -B pc_gateway/main.py`; all data/settings paths are
+relative to the gateway source files, independent of the current working directory.
 
-### 2. PC Gateway (Python)
-1. Navigate to the `pc_gateway` directory:
-   ```bash
-   cd pc_gateway
-   ```
-2. Create a virtual environment and install dependencies:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
-3. Install **FFmpeg** on your system (required for audio conversion).
-4. Create a `.env` file based on `.env.example` and add your API keys:
-   ```env
-   GROQ_API_KEY=your_groq_key_here
-   NVIDIA_API_KEY=your_nvidia_key_here
-   SERIAL_PORT=/dev/ttyACM0  # Adjust for your OS
-   ```
+The first RAG startup may download the multilingual MiniLM embedding model, parse
+PDFs and build a local index. Changes to document content/settings select a new
+consistent Chroma/BM25 snapshot; previous collections and legacy caches are preserved.
+Explicit Hugging Face offline settings are respected, so a first startup needs a
+cached model or internet access. Check the relevance of dated school documents.
 
-## 💡 Agent's Feedback (My Words)
-
-The **Streaming Architecture** is the highlight of this project. By processing audio sentence-by-sentence, we've eliminated the typical "wait for response" frustration found in many IoT voice projects. The combination of **M5Stack's physical feedback** (LEDs/Display) and **RAG-driven intelligence** makes this a very capable platform for localized information assistants.
-
----
-*Created by Gemini CLI for the M5audioprehravac project.*
+Offline tests use fake hardware/AI integrations. Physical recording/playback and
+live services require separate verification with the device and credentials.
