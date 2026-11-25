@@ -77,3 +77,22 @@ cached model or internet access. Check the relevance of dated school documents.
 
 Offline tests use fake hardware/AI integrations. Physical recording/playback and
 live services require separate verification with the device and credentials.
+
+## WiFi instead of USB
+
+The firmware can also talk to the gateway over WiFi (TCP, same protocol as serial).
+
+1. `cp include/wifi_config.example.h include/wifi_config.h` and fill in `WIFI_SSID` /
+   `WIFI_PASSWORD` (2.4 GHz; the file is gitignored). Flash once over USB.
+2. In `pc_gateway/.env` set `SERIAL_PORT=socket://m5voice.local:5555`
+   (or the IP shown in the M5 menu: hold C for 5 s).
+3. `./start.sh`. A small dot bottom-right on the idle face means the WiFi link is active.
+
+Mac and M5 must be on the same network (guest/school WiFi often isolates clients; a phone
+hotspot works). USB keeps working as a fallback whenever no WiFi gateway is connected.
+
+## Key-less Mac mode
+
+`STT_MODE=mac` (Apple on-device STT via `mac_demo/MacSTT.app`, build with
+`mac_demo/build.sh`) and `LLM_MODE=claude` (local Claude Code CLI, `LLM_CLAUDE_MODEL=haiku`)
+run the gateway without Groq/NVIDIA keys. See also [mac_demo/README.md](mac_demo/README.md).

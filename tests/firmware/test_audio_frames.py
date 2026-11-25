@@ -79,6 +79,9 @@ struct {
         output += buffer;
     }
 } Serial;
+// Firmware transport shims (USB serial path; WiFi uses the same Stream API).
+auto& link() { return Serial; }
+size_t linkReadBulk(uint8_t* buffer, size_t count) { return Serial.read(buffer, count); }
 void reset() {
     clock_ms = 0;
     cancel_at = UINT32_MAX;

@@ -49,11 +49,24 @@ def local_checks(settings):
         errors.append('Chybí knihovny: ' + ', '.join(missing) + '. Spusť ./setup.sh.')
     if not shutil.which('ffmpeg'):
         errors.append('Chybí FFmpeg v PATH; nainstaluj jej pro svůj operační systém.')
-    if not check_key(settings, 'GROQ_API_KEY'):
+    stt_mode = (settings.get('STT_MODE') or 'groq').strip().lower()
+    if stt_mode not in {'groq', 'mac'}:
+        errors.append('STT_MODE musí být groq nebo mac.')
+    elif stt_mode == 'mac':
+        if not (BASE_PATH.parent / 'mac_demo' / 'MacSTT.app').exists():
+            errors.append('Pro STT_MODE=mac chybí mac_demo/MacSTT.app; spusť mac_demo/build.sh.')
+        else:
+            notes.append('STT: Apple on-device rozpoznávání (MacSTT.app).')
+    elif not check_key(settings, 'GROQ_API_KEY'):
         errors.append('Doplň GROQ_API_KEY v pc_gateway/.env (přepis řeči).')
     mode = (settings.get('LLM_MODE') or 'cloud').strip().lower()
-    if mode not in {'local', 'cloud'}:
-        errors.append('LLM_MODE musí být local nebo cloud.')
+    if mode not in {'local', 'cloud', 'claude'}:
+        errors.append('LLM_MODE musí být local, cloud nebo claude.')
+    elif mode == 'claude':
+        if shutil.which('claude'):
+            notes.append(f"LLM: Claude Code CLI, model {settings.get('LLM_CLAUDE_MODEL') or 'haiku'}.")
+        else:
+            errors.append('Pro LLM_MODE=claude chybí příkaz claude v PATH.')
     elif mode == 'cloud' and not check_key(settings, 'NVIDIA_API_KEY'):
         errors.append('Pro LLM_MODE=cloud doplň NVIDIA_API_KEY v pc_gateway/.env.')
     elif mode == 'local':
@@ -64,6 +77,8 @@ def local_checks(settings):
     port = (settings.get('SERIAL_PORT') or '').strip()
     if not port:
         errors.append('Nastav SERIAL_PORT v pc_gateway/.env.')
+    elif '://' in port:
+        notes.append(f'Síťové spojení s M5 ({port}); dostupnost se ověří až při startu gateway.')
     elif os.name != 'nt':
         path = Path(port)
         if not path.exists():

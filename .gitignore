@@ -19,3 +19,6 @@ src/main.cpp.test
 __pycache__/
 pc_gateway/splits_cache_v2.json
 pc_gateway/splits_cache_v2.json*.tmp
+mac_demo/MacSTT.app/
+mac_demo/mac_stt
+include/wifi_config.h

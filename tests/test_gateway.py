@@ -1,5 +1,6 @@
 """Offline gateway regressions; SDKs, RAG, serial hardware and TTS are replaced."""
 import asyncio
+import errno
 import importlib.util
 import io
 import os
@@ -306,7 +307,9 @@ class GatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(gateway, 'rag_retriever', retriever), \
                     patch.object(gateway, 'ollama_client', local), patch.object(gateway, 'nvidia_client', None):
                 await gateway.handle_audio(ser, 2)
-            self.assertEqual(ser.outgoing, b'CMD:DONE\n')
+            # The device gets a reason code (on-screen notice) before DONE.
+            notice = b'CMD:MSG:STT_FAILED\n' if stage == 'stt' else b'CMD:MSG:FAILED\n'
+            self.assertEqual(ser.outgoing, notice + b'CMD:DONE\n')
             self.assertEqual(gateway.ui_state.state, 'IDLE')
 
     async def test_local_stream_stall_times_out_and_uses_cloud(self):
@@ -474,7 +477,7 @@ class GatewayAsyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_reconnect_stops_when_port_becomes_exclusively_owned(self):
         from contextlib import nullcontext
         ser = FakeSerial()
-        ser.open = MagicMock(side_effect=SerialError(11, 'Could not exclusively lock port /fake'))
+        ser.open = MagicMock(side_effect=SerialError(errno.EAGAIN, 'Could not exclusively lock port /fake'))
         conflict = SerialError('disconnected')
         with patch.object(gateway, 'open_serial_port', return_value=ser), \
                 patch.object(gateway, 'Live', return_value=nullcontext()), \
