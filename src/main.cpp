@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <WiFi.h>
 #include <ESPmDNS.h>
+#include <BluetoothSerial.h>
 #include "font_cz17.h"  // anti-aliased VLW font with Czech glyphs (tools/make_vlw_font.py)
 
 // === TRANSPORT: USB serial, or WiFi TCP when a gateway connects over the network ===
@@ -98,7 +99,86 @@ State current_state = IDLE;
 uint8_t global_volume = 255;
 bool dnd_mode = false;
 int menu_index = 0;
-const int MENU_ITEMS = 3;
+const int MENU_ITEMS = 4;
+bool bluetooth_menu = false;
+BluetoothSerial bt_serial;
+portMUX_TYPE bt_lock = portMUX_INITIALIZER_UNLOCKED;
+struct BluetoothDevice { char name[40]; uint8_t address[6]; };
+BluetoothDevice bt_devices[8];
+int bt_count = 0, bt_selected = 0;
+volatile bool bt_busy = false;
+bool bt_started = false;
+char bt_status[48] = "Bluetooth vypnut";
+
+void btSetStatus(const char* status) {
+    portENTER_CRITICAL(&bt_lock);
+    strlcpy(bt_status, status, sizeof(bt_status));
+    portEXIT_CRITICAL(&bt_lock);
+}
+
+void btFound(BTAdvertisedDevice* device) {
+    BTAddress address = device->getAddress();
+    std::string name = device->getName();
+    portENTER_CRITICAL(&bt_lock);
+    for (int i = 0; i < bt_count; ++i) {
+        if (memcmp(bt_devices[i].address, address.getNative(), 6) == 0) {
+            if (!name.empty()) strlcpy(bt_devices[i].name, name.c_str(), sizeof(bt_devices[i].name));
+            portEXIT_CRITICAL(&bt_lock);
+            return;
+        }
+    }
+    if (bt_count < 8) {
+        BluetoothDevice& entry = bt_devices[bt_count++];
+        memcpy(entry.address, address.getNative(), 6);
+        strlcpy(entry.name, name.empty() ? "Bez názvu" : name.c_str(), sizeof(entry.name));
+    }
+    portEXIT_CRITICAL(&bt_lock);
+}
+
+void btScanTask(void*) {
+    btSetStatus("Spouštím Bluetooth...");
+    if (!bt_started) {
+        bt_started = bt_serial.begin("M5Voice", true);
+        if (bt_started) bt_serial.setPin("1234");
+    }
+    if (!bt_started) {
+        btSetStatus("Chyba Bluetooth");
+    } else {
+        if (bt_serial.connected()) bt_serial.disconnect();
+        portENTER_CRITICAL(&bt_lock);
+        bt_count = 0;
+        portEXIT_CRITICAL(&bt_lock);
+        btSetStatus("Hledám (cca 10 s)...");
+        if (bt_serial.discoverAsync(btFound, 10240)) {
+            vTaskDelay(pdMS_TO_TICKS(10500));
+            bt_serial.discoverAsyncStop();
+            btSetStatus("Vyber zařízení tlačítkem A");
+        } else {
+            btSetStatus("Hledání selhalo");
+        }
+    }
+    bt_busy = false;
+    vTaskDelete(nullptr);
+}
+
+void btConnectTask(void* parameter) {
+    BluetoothDevice* device = static_cast<BluetoothDevice*>(parameter);
+    btSetStatus("Připojuji... PIN 1234");
+    bool connected = bt_serial.connect(device->address);
+    btSetStatus(connected ? "SPP spojeno" : "Spojení selhalo");
+    delete device;
+    bt_busy = false;
+    vTaskDelete(nullptr);
+}
+
+void btStartTask(TaskFunction_t task, void* parameter = nullptr) {
+    bt_busy = true;
+    if (xTaskCreate(task, "bt_menu", 6144, parameter, 1, nullptr) != pdPASS) {
+        bt_busy = false;
+        if (parameter) delete static_cast<BluetoothDevice*>(parameter);
+        btSetStatus("Chyba spuštění úlohy");
+    }
+}
 // =======================
 
 #define LED_PIN 15
@@ -196,18 +276,30 @@ static void drawEye(int cx, int cy, int w, int h, uint16_t color) {
 }
 
 // Top-right WiFi glyph: bright = gateway linked over WiFi, dim = WiFi up but no
-// gateway, dim + blinking slash = WiFi down / connecting. Hidden when not configured.
+// gateway, dim + blinking slash = WiFi down / connecting; steady slash = not configured.
 static void drawWifiIndicator() {
-    if (!wifi_enabled) return;
     const int x = 296, y = 30;
-    bool up = WiFi.status() == WL_CONNECTED;
+    bool up = wifi_enabled && WiFi.status() == WL_CONNECTED;
     uint16_t color = linkIsWifi() ? C_RED_HI : C_RED_DIM;
     canvas.fillSmoothCircle(x, y, 2, color);
     canvas.fillArc(x, y, 6, 8, 225, 315, color);
     canvas.fillArc(x, y, 11, 13, 225, 315, color);
-    if (!up && (millis() / 500) % 2) {
+    if (!up && (!wifi_enabled || (millis() / 500) % 2)) {
         canvas.drawWideLine(x - 10, y - 14, x + 10, y + 2, 2, C_RED_HI);
     }
+}
+
+// Bluetooth Classic SPP: bright when connected, dim and crossed out otherwise.
+static void drawBluetoothIndicator() {
+    const int x = 302, y = 64;
+    const bool connected = bt_started && bt_serial.connected();
+    const uint16_t color = connected ? C_RED_HI : C_RED_DIM;
+    canvas.drawWideLine(x, y - 10, x, y + 10, 2, color);
+    canvas.drawWideLine(x, y - 10, x + 6, y - 5, 2, color);
+    canvas.drawWideLine(x + 6, y - 5, x - 6, y + 5, 2, color);
+    canvas.drawWideLine(x - 6, y - 5, x + 6, y + 5, 2, color);
+    canvas.drawWideLine(x + 6, y + 5, x, y + 10, 2, color);
+    if (!connected) canvas.drawWideLine(x - 9, y - 11, x + 9, y + 11, 2, C_RED_HI);
 }
 
 // Top-left power state (primary info): charging = bright lightning bolt,
@@ -243,6 +335,35 @@ void drawFace(State state, bool blink = false, int y_offset = 0) {
     canvas.fillScreen(C_BG);
 
     if (state == MENU) {
+        if (bluetooth_menu) {
+            char status[48];
+            BluetoothDevice selected = {};
+            int count;
+            portENTER_CRITICAL(&bt_lock);
+            strlcpy(status, bt_status, sizeof(status));
+            count = bt_count;
+            if (count && bt_selected < count) selected = bt_devices[bt_selected];
+            portEXIT_CRITICAL(&bt_lock);
+            canvas.setTextDatum(top_center);
+            canvas.setTextColor(C_RED);
+            canvas.drawString("BLUETOOTH CLASSIC", 160, 15);
+            canvas.setTextColor(C_TEXT);
+            canvas.drawString(status, 160, 48);
+            if (count) {
+                canvas.drawString(String(bt_selected + 1) + "/" + String(count) + " " + String(selected.name), 160, 85);
+                char address[18];
+                snprintf(address, sizeof(address), "%02X:%02X:%02X:%02X:%02X:%02X", selected.address[0], selected.address[1], selected.address[2], selected.address[3], selected.address[4], selected.address[5]);
+                canvas.drawString(address, 160, 115);
+            } else {
+                canvas.drawString("Zapni viditelnost EV3", 160, 90);
+            }
+            canvas.setTextColor(C_RED_DIM);
+            canvas.drawString("PIN: 1234", 160, 150);
+            canvas.setTextDatum(bottom_center);
+            canvas.drawString("A: další  B: připojit  C: zpět", 160, 230);
+            canvas.pushSprite(0, 0);
+            return;
+        }
         canvas.setTextDatum(top_center);
         canvas.setTextColor(C_RED);
         canvas.drawString("TAJNÉ MENU", 160, 20);
@@ -251,7 +372,7 @@ void drawFace(State state, bool blink = false, int y_offset = 0) {
         canvas.drawString(wifiStatusText(), 160, 50);
 
         for (int i = 0; i < MENU_ITEMS; i++) {
-            int y = 90 + (i * 40);
+            int y = 78 + (i * 34);
             if (i == menu_index) {
                 canvas.fillSmoothRoundRect(40, y - 6, 240, 34, 17, C_PANEL);
                 canvas.setTextColor(C_RED_HI);
@@ -262,7 +383,8 @@ void drawFace(State state, bool blink = false, int y_offset = 0) {
             String label = "";
             if (i == 0) label = "Hlasitost: " + String(map(global_volume, 0, 255, 0, 100)) + " %";
             if (i == 1) label = "Nerušit: " + String(dnd_mode ? "ZAP" : "VYP");
-            if (i == 2) label = "Zavřít menu";
+            if (i == 2) label = "Bluetooth EV3";
+            if (i == 3) label = "Zavřít menu";
 
             canvas.drawString(label, 160, y);
         }
@@ -344,6 +466,7 @@ void drawFace(State state, bool blink = false, int y_offset = 0) {
 
     drawWifiIndicator();
     drawBatteryIndicator();
+    drawBluetoothIndicator();
 
     // Status label above the panel; a transient notice (error) overrides it.
     canvas.setTextDatum(top_center);
@@ -635,6 +758,24 @@ void loop() {
     }
 
     if (current_state == MENU) {
+        if (bluetooth_menu) {
+            if (M5.BtnA.wasPressed() && !bt_busy) {
+                portENTER_CRITICAL(&bt_lock);
+                if (bt_count) bt_selected = (bt_selected + 1) % bt_count;
+                portEXIT_CRITICAL(&bt_lock);
+            }
+            if (M5.BtnB.wasPressed() && !bt_busy) {
+                BluetoothDevice selected = {};
+                bool found = false;
+                portENTER_CRITICAL(&bt_lock);
+                if (bt_count && bt_selected < bt_count) { selected = bt_devices[bt_selected]; found = true; }
+                portEXIT_CRITICAL(&bt_lock);
+                if (found) btStartTask(btConnectTask, new BluetoothDevice(selected));
+                else { bt_selected = 0; btStartTask(btScanTask); }
+            }
+            if (M5.BtnC.wasPressed() && !bt_busy) bluetooth_menu = false;
+            return;
+        }
         if (M5.BtnA.wasPressed()) {
             menu_index = (menu_index + 1) % MENU_ITEMS;
         }
@@ -658,7 +799,11 @@ void loop() {
                     delay(50);
                     speakerPowerOff();
                 }
-            } else if (menu_index == 2) { // Exit
+            } else if (menu_index == 2) {
+                bluetooth_menu = true;
+                bt_selected = 0;
+                if (!bt_busy) btStartTask(btScanTask);
+            } else if (menu_index == 3) { // Exit
                 current_state = IDLE;
             }
         }

@@ -142,6 +142,17 @@ Na zařízení zahájí tlačítko **A** nahrávání; krátké **C** zruší po
 Podržení **C** přes 5 sekund v klidovém stavu otevře menu. V menu **A**
 přepíná položky, **B** mění hlasitost/DND a **C** menu zavře.
 
+### Test Bluetooth s EV3
+
+Na EV3 zapni Bluetooth a viditelnost. V tajném menu vyber **Bluetooth EV3**
+tlačítkem A a otevři tlačítkem B. Automaticky proběhne přibližně desetisekundové
+vyhledávání Bluetooth Classic. Tlačítkem A vyber zařízení podle názvu a adresy,
+B zahájí SPP spojení a C se vrátí do menu. Při párování potvrď na EV3 PIN 1234.
+Zpráva „SPP spojeno“ potvrzuje spojení, nikoli zatím ovládání nebo odpověď EV3.
+Pro nové vyhledání se vrať tlačítkem C a položku Bluetooth znovu otevři.
+Během vyhledávání a připojování počkej na dokončení operace. Seznam obsahuje
+nejvýše osm nalezených zařízení a nastavení se po restartu neukládá.
+
 ## Ověření bez hardwaru
 
 ```bash
