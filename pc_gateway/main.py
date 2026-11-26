@@ -5,6 +5,7 @@ import os
 import errno
 import hashlib
 import tempfile
+import unicodedata
 from pathlib import Path
 from contextlib import contextmanager, suppress
 
@@ -313,16 +314,17 @@ async def read_audio(ser, size):
     if size <= 0 or size > MAX_AUDIO_BYTES or size % 2:
         raise serial.SerialException(f'Invalid AUDIO length: {size}; expected even size 2..{MAX_AUDIO_BYTES}.')
     data = bytearray()
-    deadline = time.monotonic() + SERIAL_TIMEOUT
+    idle_timeout = 15.0 if is_network_port(SERIAL_PORT) else SERIAL_TIMEOUT
+    deadline = time.monotonic() + idle_timeout
     while len(data) < size:
         chunk = ser.read(min(size - len(data), 4096))
         if chunk:
             data.extend(chunk)
-            deadline = time.monotonic() + SERIAL_TIMEOUT
+            deadline = time.monotonic() + idle_timeout
         elif time.monotonic() >= deadline:
             raise serial.SerialTimeoutException(
                 f'Incomplete AUDIO frame on {SERIAL_PORT}: received {len(data)}/{size} bytes; '
-                f'no data for {SERIAL_TIMEOUT:g}s. Check USB and stop other serial readers; '
+                f'no data for {idle_timeout:g}s. Check the connection and stop other readers; '
                 'reconnect to restore framing.')
         else:
             await asyncio.sleep(0.01)
@@ -544,7 +546,22 @@ async def stream_tts_to_m5(ser, text):
         print_error(f"TTS Error: {str(e)}")
         return False
 
-async def handle_audio(ser, size):
+def ev3_voice_command(text):
+    """Only accept explicit, complete commands; unknown speech never moves the robot."""
+    normalized = unicodedata.normalize('NFKD', text.casefold())
+    normalized = ''.join(c for c in normalized if not unicodedata.combining(c))
+    normalized = ' '.join(''.join(c if c.isalnum() else ' ' for c in normalized).split())
+    commands = {
+        'FORWARD': {'dopredu', 'do predu', 'jed dopredu', 'jed do predu', 'jed vpred', 'vpred', 'jed rovne'},
+        'BACK': {'dozadu', 'jed dozadu', 'couvej', 'couvni'},
+        'LEFT': {'doleva', 'otoc se doleva', 'zatoc doleva'},
+        'RIGHT': {'doprava', 'otoc se doprava', 'zatoc doprava'},
+        'STOP': {'stop', 'stuj', 'zastav', 'zastav se'},
+    }
+    return next((command for command, phrases in commands.items() if normalized in phrases), None)
+
+
+async def handle_audio(ser, size, ev3_mode=False):
     """Finish every conversation, including early failures and user cancellation."""
     frame_intact = True
     try:
@@ -553,6 +570,10 @@ async def handle_audio(ser, size):
         if not text:
             # Tell the device why nothing will be spoken (shown as an on-screen notice).
             write_all(ser, b'CMD:MSG:NO_SPEECH\n' if text == '' else b'CMD:MSG:STT_FAILED\n')
+            return
+        if ev3_mode:
+            command = ev3_voice_command(text)
+            write_all(ser, f'CMD:EV3:{command}\n'.encode() if command else b'CMD:EV3_UNKNOWN\n')
             return
         sentences = get_llm_responses(text, ser)
         try:
@@ -626,10 +647,14 @@ async def main_loop():
                         update_ui()
                     elif line is not None and line.startswith('AUDIO:'):
                         try:
-                            size = int(line.split(':', 1)[1])
+                            audio_header = line.split(':')
+                            ev3_mode = len(audio_header) == 3 and audio_header[1] == 'EV3'
+                            if len(audio_header) != (3 if ev3_mode else 2):
+                                raise ValueError('Invalid AUDIO header')
+                            size = int(audio_header[-1])
                         except ValueError as exc:
                             raise serial.SerialException('Invalid AUDIO header; resetting connection.') from exc
-                        await handle_audio(ser, size)
+                        await handle_audio(ser, size, ev3_mode)
                     elif line is not None and line.startswith('CMD:ERROR:'):
                         try:
                             check_device_error(line)

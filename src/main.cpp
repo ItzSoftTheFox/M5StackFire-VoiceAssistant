@@ -5,6 +5,8 @@
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <BluetoothSerial.h>
+#include <lwip/sockets.h>
+#include <errno.h>
 #include "font_cz17.h"  // anti-aliased VLW font with Czech glyphs (tools/make_vlw_font.py)
 
 // === TRANSPORT: USB serial, or WiFi TCP when a gateway connects over the network ===
@@ -38,12 +40,53 @@ size_t linkReadBulk(uint8_t* dst, size_t n) {
 // WiFiClient::flush() discards RX data on ESP32; only drain TX on the UART.
 void linkFlushTx() { if (!linkIsWifi()) Serial.flush(); }
 
+// Keep a frame on one transport, retry partial TCP writes, and bound stalls.
+bool sendAudioFrame(const uint8_t* data, size_t size, bool ev3, bool use_wifi) {
+    char header[40];
+    int header_size = snprintf(header, sizeof(header), ev3 ? "AUDIO:EV3:%u\n" : "AUDIO:%u\n", (unsigned)size);
+    if (!use_wifi) {
+        Serial.write((const uint8_t*)header, header_size);
+        size_t written = Serial.write(data, size);
+        Serial.flush();
+        return written == size;
+    }
+    if (!linkIsWifi()) return false;
+    const int fd = wifi_client.fd();
+    uint8_t chunk[1024];
+    size_t offset = 0;
+    const size_t total = header_size + size;
+    uint32_t last_progress = millis();
+    while (offset < total) {
+        size_t length;
+        if (offset < (size_t)header_size) {
+            length = header_size - offset;
+            memcpy(chunk, header + offset, length);
+        } else {
+            size_t audio_offset = offset - header_size;
+            length = min(sizeof(chunk), size - audio_offset);
+            memcpy(chunk, data + audio_offset, length);
+        }
+        int sent = send(fd, chunk, length, MSG_DONTWAIT);
+        if (sent > 0) {
+            offset += sent;
+            last_progress = millis();
+        } else if ((sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) ||
+                   !wifi_client.connected() || millis() - last_progress > 8000) {
+            wifi_client.stop();
+            return false;
+        }
+        delay(1);
+    }
+    return true;
+}
+
 void wifiBegin() {
     if (strlen(WIFI_SSID) == 0) return;
     wifi_enabled = true;
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(WIFI_HOSTNAME);
-    WiFi.setSleep(false);  // lower latency for audio streaming
+    // ESP-IDF 4.4 requires Wi-Fi modem sleep for Wi-Fi/Bluetooth coexistence.
+    WiFi.setSleep(true);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
@@ -108,6 +151,8 @@ BluetoothDevice bt_devices[8];
 int bt_count = 0, bt_selected = 0;
 volatile bool bt_busy = false;
 bool bt_started = false;
+bool recording_ev3 = false;
+bool recording_wifi = false;
 char bt_status[48] = "Bluetooth vypnut";
 
 void btSetStatus(const char* status) {
@@ -178,6 +223,29 @@ void btStartTask(TaskFunction_t task, void* parameter = nullptr) {
         if (parameter) delete static_cast<BluetoothDevice*>(parameter);
         btSetStatus("Chyba spuštění úlohy");
     }
+}
+
+// A/C are front motors, B/D rear motors mounted in the opposite direction.
+// Each motor brakes after 1 s on the brick.
+bool ev3Drive(const String& command) {
+    if (!bt_started || !bt_serial.connected()) return false;
+    if (command == "STOP") {
+        const uint8_t packet[] = { 0x09, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0xA3, 0x00, 0x0F, 0x01 };
+        return bt_serial.write(packet, sizeof(packet)) == sizeof(packet);
+    }
+    int8_t left = 100, right = 100;
+    if (command == "BACK") left = right = -100;
+    else if (command == "LEFT") left = -100;
+    else if (command == "RIGHT") right = -100;
+    else if (command != "FORWARD") return false;
+    const uint8_t packet[] = {
+        0x31, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00,
+        0xAD, 0x00, 0x01, 0x81, (uint8_t)right, 0x00, 0x82, 0xE8, 0x03, 0x00, 0x01,
+        0xAD, 0x00, 0x02, 0x81, (uint8_t)-right, 0x00, 0x82, 0xE8, 0x03, 0x00, 0x01,
+        0xAD, 0x00, 0x04, 0x81, (uint8_t)left, 0x00, 0x82, 0xE8, 0x03, 0x00, 0x01,
+        0xAD, 0x00, 0x08, 0x81, (uint8_t)-left, 0x00, 0x82, 0xE8, 0x03, 0x00, 0x01
+    };
+    return bt_serial.write(packet, sizeof(packet)) == sizeof(packet);
 }
 // =======================
 
@@ -481,6 +549,7 @@ void drawFace(State state, bool blink = false, int y_offset = 0) {
     if (state != IDLE) {
         canvas.setTextDatum(bottom_center);
         canvas.setTextColor(C_RED_DIM);
+        if (state == LISTENING) canvas.drawString("HOTOVO", 160, 235);
         canvas.drawString("ZRUŠIT", 255, 235);
     }
 
@@ -820,6 +889,12 @@ void loop() {
         
         if (line == "PING") {
             // keep-alive from the gateway; nothing else to do
+        } else if (line.startsWith("CMD:EV3:") && current_state == THINKING && recording_ev3) {
+            if (!bt_started || !bt_serial.connected()) showNotice("EV3 ODPOJENO", 5000);
+            else if (ev3Drive(line.substring(8))) showNotice("PŘÍKAZ ODESLÁN", 5000);
+            else showNotice("CHYBA PŘÍKAZU EV3", 5000);
+        } else if (line == "CMD:EV3_UNKNOWN" && current_state == THINKING && recording_ev3) {
+            showNotice("NEZNÁMÝ PŘÍKAZ", 5000);
         } else if (line.startsWith("CMD:MSG:")) {
             showNotice(noticeForCode(line.substring(8)));
         } else if (line == "CMD:STREAM") {
@@ -990,6 +1065,8 @@ void loop() {
     if (M5.BtnA.wasPressed() && current_state == IDLE && !gatewayOnline()) {
         showNotice("SERVER NEDOSTUPNÝ");
     } else if (M5.BtnA.wasPressed() && current_state == IDLE) {
+        recording_ev3 = bt_started && bt_serial.connected();
+        recording_wifi = linkIsWifi();
         current_state = LISTENING;
         drawUI(LISTENING);
         
@@ -1003,6 +1080,13 @@ void loop() {
         last_voice_time = millis();
         voice_detected = false;
         noise_level = 0x7fffffff;
+    }
+
+    if (current_state == LISTENING && M5.BtnB.wasPressed()) {
+        // Freeze the sample count before sending, just as on automatic silence.
+        portENTER_CRITICAL(&timerMux);
+        is_recording = false;
+        portEXIT_CRITICAL(&timerMux);
     }
 
     if (current_state == LISTENING && is_recording) {
@@ -1049,8 +1133,10 @@ void loop() {
         
         int bytes_to_send = sample_index * sizeof(int16_t);
         
-        link().printf("AUDIO:%d\n", bytes_to_send);
-        link().write((uint8_t*)audio_buffer, bytes_to_send);
-        linkFlushTx();
+        if (!sendAudioFrame((uint8_t*)audio_buffer, bytes_to_send, recording_ev3, recording_wifi)) {
+            last_gateway_rx = 0;
+            finishConversation();
+            showNotice("CHYBA PŘENOSU ZVUKU", 5000);
+        }
     }
 }

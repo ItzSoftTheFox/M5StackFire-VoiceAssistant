@@ -50,6 +50,31 @@ def load_gateway():
 gateway = load_gateway()
 
 
+class Ev3VoiceTests(unittest.IsolatedAsyncioTestCase):
+    def test_recognizes_only_complete_commands(self):
+        self.assertEqual(gateway.ev3_voice_command('Jeď dopředu!'), 'FORWARD')
+        self.assertEqual(gateway.ev3_voice_command('Otoč se doleva.'), 'LEFT')
+        self.assertEqual(gateway.ev3_voice_command('Zastav'), 'STOP')
+        for text in ('nejezdi dopředu', 'nezastavuj', 'jeď dopředu a doprava', 'co je doprava'):
+            self.assertIsNone(gateway.ev3_voice_command(text))
+
+    async def test_robot_mode_does_not_call_assistant(self):
+        ser = FakeSerial()
+        with patch.object(gateway, 'read_audio', AsyncMock(return_value=b'xx')), \
+             patch.object(gateway, 'process_audio_stt', AsyncMock(return_value='Jeď dopředu')), \
+             patch.object(gateway, 'get_llm_responses') as assistant:
+            await gateway.handle_audio(ser, 2, ev3_mode=True)
+        self.assertEqual(ser.outgoing, b'CMD:EV3:FORWARD\nCMD:DONE\n')
+        assistant.assert_not_called()
+
+    async def test_unknown_robot_command_does_not_move(self):
+        ser = FakeSerial()
+        with patch.object(gateway, 'read_audio', AsyncMock(return_value=b'xx')), \
+             patch.object(gateway, 'process_audio_stt', AsyncMock(return_value='nejezdi dopředu')):
+            await gateway.handle_audio(ser, 2, ev3_mode=True)
+        self.assertEqual(ser.outgoing, b'CMD:EV3_UNKNOWN\nCMD:DONE\n')
+
+
 class FakeSerial:
     def __init__(self, incoming=b'', write_limit=None, ack_on_play=False, reply_on_play=b'ACK\n'):
         self.incoming = bytearray(incoming)

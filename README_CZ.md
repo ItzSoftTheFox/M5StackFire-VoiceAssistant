@@ -138,7 +138,8 @@ neúplný příjem PCM a obsahuje `received/expected`; `SPEAKER_START_FAILED` ne
 `SPEAKER_REJECTED` označuje selhání přehrávače. Tyto důvody vyžadují také aktuální
 firmware, stará verze pro ně posílala stejnou zprávu jako při stisku C.
 
-Na zařízení zahájí tlačítko **A** nahrávání; krátké **C** zruší požadavek.
+Na zařízení zahájí tlačítko **A** nahrávání; **B** během nahrávání poslech
+ukončí a odešle nahrávku ke zpracování, krátké **C** požadavek zruší.
 Podržení **C** přes 5 sekund v klidovém stavu otevře menu. V menu **A**
 přepíná položky, **B** mění hlasitost/DND a **C** menu zavře.
 
@@ -152,6 +153,21 @@ Zpráva „SPP spojeno“ potvrzuje spojení, nikoli zatím ovládání nebo odp
 Pro nové vyhledání se vrať tlačítkem C a položku Bluetooth znovu otevři.
 Během vyhledávání a připojování počkej na dokončení operace. Seznam obsahuje
 nejvýše osm nalezených zařízení a nastavení se po restartu neukládá.
+
+### Základní hlasové řízení EV3
+
+Spusť aktuální PC gateway a připoj EV3 přes Bluetooth v menu. Při zahájení
+nahrávání tlačítkem A se podle stavu spojení vybere režim řízení EV3; bez
+spojení zůstává běžný asistent. Zatím se nenaslouchá nepřetržitě. Vyslov celý
+příkaz: „jeď dopředu“, „jeď dozadu“ / „couvej“, „otoč se doleva“, „otoč se
+doprava“ nebo „zastav“. Neznámé příkazy robot neprovede.
+
+Motorové porty A a B jsou pravá strana, C a D levá; zadní motory B a D mají
+obrácený směr proti předním A a C. Pohyb používá výkon 100 %
+na jednu sekundu a EV3 po něm samo zabrzdí; příkaz „zastav“ brzdí všechny čtyři
+motory. První zkoušku proveď se zvednutými koly a ověř směr každého motoru:
+podle montáže může být nutné jeho směr obrátit. Zpráva „PŘÍKAZ ODESLÁN“ potvrzuje
+pouze odeslání, nikoli vykonání. Při výpadku spojení se pohyb neodesílá.
 
 ## Ověření bez hardwaru
 
